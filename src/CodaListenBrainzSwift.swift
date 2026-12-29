@@ -2303,6 +2303,7 @@ private struct LBArtistEvolutionCard: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 18)
             } else {
+                let legendSeries = cache.evolutionSeries
                 VStack(spacing: 10) {
                     Canvas { context, size in
                         let left: CGFloat = 8
@@ -2369,8 +2370,8 @@ private struct LBArtistEvolutionCard: View {
                     }
                     .frame(height: 150)
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 5) {
-                        ForEach(series.indices, id: \.self) { i in
-                            let s = series[i]
+                        ForEach(legendSeries.indices, id: \.self) { i in
+                            let s = legendSeries[i]
                             HStack(spacing: 5) {
                                 RoundedRectangle(cornerRadius: 2)
                                     .fill(LBV2Theme.palette[i % LBV2Theme.palette.count])

@@ -38,13 +38,13 @@ private let kLBMaxLogLines = 300
 private let kLBMaxPending = 80
 private let kLBThreeFingerMessage = "三指长按：打开 ListenBrainz 设置"
 
-private func lbString(_ value: Any?) -> String {
+func lbString(_ value: Any?) -> String {
     if let s = value as? String { return s }
     if let n = value as? NSNumber { return n.stringValue }
     return ""
 }
 
-private func lbDouble(_ value: Any?) -> Double {
+func lbDouble(_ value: Any?) -> Double {
     if let n = value as? NSNumber { return n.doubleValue }
     if let s = value as? String { return Double(s) ?? 0.0 }
     return 0.0
