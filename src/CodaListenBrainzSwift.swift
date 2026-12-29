@@ -521,13 +521,13 @@ private struct CodaLBLogsView: View {
 // MARK: - Stats models
 
 private enum LBTimeRange: String, Codable, CaseIterable, Identifiable {
-    case week = "week"
-    case month = "month"
-    case year = "year"
+    case week = "this_week"
+    case month = "this_month"
+    case year = "this_year"
     case lastWeek = "last_week"
     case lastMonth = "last_month"
     case lastYear = "last_year"
-    case all = "all"
+    case all = "all_time"
 
     var id: String { rawValue }
 
@@ -792,6 +792,72 @@ private struct LBStatsCache: Codable {
         try c.encode(genreCounts, forKey: .genreCounts)
         try c.encode(evolutionLabels, forKey: .evolutionLabels)
         try c.encode(evolutionSeries, forKey: .evolutionSeries)
+    }
+}
+
+// MARK: - v1.x cache compatibility
+
+private struct LBLegacyArtist: Codable {
+    let name: String
+    let count: Int
+}
+
+private struct LBLegacyTrack: Codable {
+    let track: String
+    let artist: String
+    let release: String?
+    let count: Int
+}
+
+private struct LBLegacyDay: Codable {
+    let date: Date
+    let label: String
+    let count: Int
+}
+
+private struct LBLegacyListen: Codable {
+    let uid: String
+    let listenedAt: Date
+    let artist: String
+    let track: String
+    let release: String?
+}
+
+private struct LBLegacyStatsCache: Codable {
+    let username: String
+    let range: String
+    let fetchedAt: Date
+    let totalListens: Int
+    let topArtists: [LBLegacyArtist]
+    let topRecordings: [LBLegacyTrack]
+    let dailyActivity: [LBLegacyDay]
+    let hourlyCounts: [Int]
+    let recentListens: [LBLegacyListen]
+
+    func converted() -> LBStatsCache {
+        let art = CodaLocalArtwork.shared
+        let artists = topArtists.map {
+            LBArtist(name: $0.name, count: $0.count, imageURL: art.localArtistCover($0.name))
+        }
+        let tracks = topRecordings.map { t -> LBTrack in
+            let release = t.release ?? ""
+            return LBTrack(track: t.track, artist: t.artist, release: release, count: t.count,
+                           coverURL: art.localCover(track: t.track, artist: t.artist, album: release))
+        }
+        let listens = recentListens.map { l -> LBListen in
+            let release = l.release ?? ""
+            return LBListen(id: l.uid, listenedAt: Int(l.listenedAt.timeIntervalSince1970),
+                            track: l.track, artist: l.artist, release: release, duration: 0,
+                            releaseMBID: nil, artistMBID: nil, releaseYear: nil, genres: nil)
+        }
+        let days = dailyActivity.map { LBDay(day: $0.label, count: $0.count) }
+        let first = recentListens.map { Int($0.listenedAt.timeIntervalSince1970) }.min()
+        let last = recentListens.map { Int($0.listenedAt.timeIntervalSince1970) }.max()
+        return LBStatsCache(username: username, range: LBTimeRange(rawValue: range) ?? .month,
+                            generatedAt: fetchedAt, totalListens: totalListens,
+                            firstListenedAt: first, lastListenedAt: last,
+                            topArtists: artists, topRecordings: tracks,
+                            dailyActivity: days, hourlyCounts: hourlyCounts, recentListens: listens)
     }
 }
 
@@ -1159,14 +1225,21 @@ private final class CodaLBStatsStore: ObservableObject {
     func loadCache() {
         errorMessage = nil
         let url = cacheURL(for: range)
-        if let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode(LBStatsCache.self, from: data) {
-            cache = decoded
-            refreshedAt = decoded.generatedAt
-        } else {
-            cache = nil
-            refreshedAt = nil
+        if let data = try? Data(contentsOf: url) {
+            if let decoded = try? JSONDecoder().decode(LBStatsCache.self, from: data) {
+                cache = decoded
+                refreshedAt = decoded.generatedAt
+                return
+            }
+            if let legacy = try? JSONDecoder().decode(LBLegacyStatsCache.self, from: data) {
+                let converted = legacy.converted()
+                cache = converted
+                refreshedAt = converted.generatedAt
+                return
+            }
         }
+        cache = nil
+        refreshedAt = nil
     }
 
     private func writeCache(_ value: LBStatsCache) {
@@ -1930,13 +2003,16 @@ private struct LBAlbumCollageCard: View {
                 let items = Array(cache.topAlbums.prefix(6))
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
                     ForEach(items) { album in
-                        LBArtworkView(
-                            source: album.coverURL,
-                            query: album.artist.isEmpty ? album.release : "\(album.artist) \(album.release)",
-                            kind: .album,
-                            corner: 8
-                        )
-                        .aspectRatio(1, contentMode: .fit)
+                        Color.clear
+                            .aspectRatio(1, contentMode: .fit)
+                            .overlay(
+                                LBArtworkView(
+                                    source: album.coverURL,
+                                    query: album.artist.isEmpty ? album.release : "\(album.artist) \(album.release)",
+                                    kind: .album,
+                                    corner: 8
+                                )
+                            )
                     }
                     if items.count < 6 {
                         ForEach(0..<(6 - items.count), id: \.self) { _ in
@@ -2498,4 +2574,5 @@ private struct LBRecentListensCard: View {
         return f.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
     }
 }
+
 
