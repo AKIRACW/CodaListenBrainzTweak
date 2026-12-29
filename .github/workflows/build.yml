@@ -17,14 +17,21 @@ jobs:
           xcodebuild -version
           xcrun -sdk iphoneos clang --version
 
-      - name: Build dylib (arm64, min iOS 16.0)
+      - name: Build dylib (ObjC manager + SwiftUI settings/stats, arm64, min iOS 16.0)
         run: |
+          mkdir -p build
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
-            -dynamiclib \
-            -install_name @executable_path/Frameworks/CodaListenBrainz.dylib \
             -fobjc-arc -O2 -Wall \
-            -o CodaListenBrainz.dylib src/CodaListenBrainz.m \
-            -framework UIKit -framework Foundation \
+            -c src/CodaListenBrainz.m -o build/CodaListenBrainz.o
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -sdk "$SDK" \
+            -swift-version 5 -O -emit-library \
+            -module-name CodaListenBrainzSwift \
+            -import-objc-header src/CodaListenBrainzBridge.h \
+            -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaListenBrainz.dylib \
+            -o CodaListenBrainz.dylib \
+            build/CodaListenBrainz.o src/CodaListenBrainzSwift.swift \
+            -framework UIKit -framework SwiftUI -framework Foundation \
             -framework MediaPlayer -framework QuartzCore -framework CoreGraphics
           file CodaListenBrainz.dylib
           otool -L CodaListenBrainz.dylib

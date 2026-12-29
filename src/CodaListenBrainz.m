@@ -28,7 +28,7 @@
 #import <objc/runtime.h>
 #import <math.h>
 
-static NSString * const kLBVersion = @"1.3.0";
+static NSString * const kLBVersion = @"1.4.0";
 static NSString * const kLBClientName = @"coda-listenbrainz-tweak";
 
 static NSString * const kLBTokenKey = @"CodaLBToken";
@@ -254,7 +254,11 @@ static double LBNow(void) {
 
 #pragma mark - Manager interface
 
-@interface CodaLBManager : NSObject
+@interface CodaLBSettingsHost : NSObject
++ (UIViewController *)makeController;
+@end
+
+@interface CodaLBManager : NSObject <UIGestureRecognizerDelegate>
 + (instancetype)shared;
 - (void)start;
 - (void)observeInfo:(NSDictionary *)info;
@@ -275,6 +279,7 @@ static double LBNow(void) {
 - (NSString *)logsText;
 - (void)clearLogs;
 - (void)openSettings;
+- (void)settingsDidClose;
 @end
 
 #pragma mark - Settings view controller
@@ -758,7 +763,7 @@ static double LBNow(void) {
 @interface CodaLBManager ()
 @property (nonatomic, strong) CodaLBTrackState *currentTrack;
 @property (nonatomic, strong) CodaLBOverlayWindow *overlayWindow;
-@property (nonatomic, weak) UINavigationController *settingsNav;
+@property (nonatomic, weak) UIViewController *settingsNav;
 @property (nonatomic, copy) NSString *lastError;
 - (void)tick;
 - (void)appDidBecomeActive:(NSNotification *)note;
@@ -766,6 +771,10 @@ static double LBNow(void) {
 - (NSString *)appStateLabel;
 - (void)creditCurrentTrackUpToNow;
 - (void)settingsClosedNotification:(NSNotification *)note;
+- (void)settingsDidClose;
+- (void)checkSettingsDismissed;
+- (void)ensureThreeFingerGesture;
+- (void)handleThreeFingerLongPress:(UILongPressGestureRecognizer *)recognizer;
 - (void)updateFloatingButtonVisibility;
 - (void)refreshSettingsEntry;
 - (UIViewController *)findSettingsViewController;
@@ -1114,8 +1123,9 @@ static double LBNow(void) {
     if (!self.overlayWindow) [self ensureOverlay];
     [self updateFloatingButtonVisibility];
     [self clampFloatingPillIfNeeded];
-    if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
-        [self refreshSettingsEntry];
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateBackground) {
+        [self ensureThreeFingerGesture];
+        [self checkSettingsDismissed];
     }
     NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
     [self observeInfo:info];
@@ -1268,22 +1278,83 @@ static double LBNow(void) {
     }
     _settingsOpen = YES;
     [self updateFloatingButtonVisibility];
-    CodaLBSettingsViewController *vc = [[CodaLBSettingsViewController alloc] init];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
-    nav.modalPresentationStyle = UIModalPresentationFormSheet;
-    self.settingsNav = nav;
-    [top presentViewController:nav animated:YES completion:nil];
+    UIViewController *host = [CodaLBSettingsHost makeController];
+    host.modalPresentationStyle = UIModalPresentationFormSheet;
+    self.settingsNav = host;
+    [top presentViewController:host animated:YES completion:nil];
 }
 
-- (void)settingsClosedNotification:(NSNotification *)note {
+- (void)settingsDidClose {
     if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self settingsClosedNotification:note]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ [self settingsDidClose]; });
         return;
     }
     _settingsOpen = NO;
     self.settingsNav = nil;
     [self updateFloatingButtonVisibility];
     [self updateFloatingButtonAppearance];
+}
+
+- (void)settingsClosedNotification:(NSNotification *)note {
+    [self settingsDidClose];
+}
+
+- (void)checkSettingsDismissed {
+    if (!_settingsOpen) return;
+    UIViewController *host = self.settingsNav;
+    if (!host) {
+        // Still inside the presentation turn; only clear when the flag is
+        // left dangling without a host for a full tick.
+        return;
+    }
+    if (host.isBeingPresented || host.isBeingDismissed) return;
+    if (host.presentingViewController == nil) {
+        [self settingsDidClose];
+    }
+}
+
+#pragma mark - Three-finger long press entry
+
+static char kLBThreeFingerGestureKey;
+
+- (void)ensureThreeFingerGesture {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self ensureThreeFingerGesture]; });
+        return;
+    }
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        if (window == self.overlayWindow) continue;
+        if (window.hidden || window.alpha <= 0.01) continue;
+        BOOL found = NO;
+        for (UIGestureRecognizer *g in window.gestureRecognizers) {
+            if (objc_getAssociatedObject(g, &kLBThreeFingerGestureKey)) { found = YES; break; }
+        }
+        if (found) continue;
+        UILongPressGestureRecognizer *g = [[UILongPressGestureRecognizer alloc] initWithTarget:self
+                                                                                        action:@selector(handleThreeFingerLongPress:)];
+        g.numberOfTouchesRequired = 3;
+        g.minimumPressDuration = 0.8;
+        g.allowableMovement = 35.0;
+        g.cancelsTouchesInView = NO;
+        g.delaysTouchesBegan = NO;
+        g.delaysTouchesEnded = NO;
+        g.delegate = self;
+        objc_setAssociatedObject(g, &kLBThreeFingerGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [window addGestureRecognizer:g];
+    }
+}
+
+- (void)handleThreeFingerLongPress:(UILongPressGestureRecognizer *)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateBegan) return;
+    UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [feedback impactOccurred];
+    [self appendLog:@"三指长按：打开 ListenBrainz 设置" isError:NO];
+    [self openSettings];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return YES;
 }
 
 #pragma mark - Coda Settings entry
