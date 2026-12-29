@@ -8,6 +8,7 @@
 //
 
 import UIKit
+import SwiftUI
 import Foundation
 import MediaPlayer
 import QuartzCore
@@ -258,9 +259,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         glassView.isUserInteractionEnabled = false
         glassView.clipsToBounds = true
         glassView.layer.cornerCurve = .circular
-        let nativeGlass = NSClassFromString("UIGlassEffect") != nil &&
-            (glassView.effect is NSObject) &&
-            type(of: glassView.effect as AnyObject) != UIBlurEffect.self
+        let nativeGlass = NSClassFromString("UIGlassEffect") != nil && !(glassView.effect is UIBlurEffect)
         tintView.backgroundColor = UIColor { traits in
             let dark = traits.userInterfaceStyle == .dark
             if dark {
@@ -305,7 +304,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         onTap?()
     }
 
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === pan {
             let t = pan.translation(in: superview)
             return hypot(t.x, t.y) > 5.0
@@ -659,7 +658,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
         let bounds = scene.coordinateSpace.bounds
         let win = LBOverlayWindow(windowScene: scene)
         win.frame = bounds
-        win.windowLevel = UIWindow.Level.alert + 50.0
+        win.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 50.0)
         win.backgroundColor = .clear
         let root = UIViewController()
         root.view.backgroundColor = .clear
@@ -741,7 +740,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
             for scene in UIApplication.shared.connectedScenes {
                 guard let ws = scene as? UIWindowScene else { continue }
                 for w in ws.windows where w !== overlayWindow {
-                    if !w.isHidden && w.windowLevel <= .normal { key = w; break }
+                    if !w.isHidden && w.windowLevel.rawValue <= UIWindow.Level.normal.rawValue { key = w; break }
                 }
                 if key != nil { break }
             }
