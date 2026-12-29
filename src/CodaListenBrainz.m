@@ -27,7 +27,7 @@
 #import <objc/runtime.h>
 #import <math.h>
 
-static NSString * const kLBVersion = @"1.1.0";
+static NSString * const kLBVersion = @"1.2.0";
 static NSString * const kLBClientName = @"coda-listenbrainz-tweak";
 
 static NSString * const kLBTokenKey = @"CodaLBToken";
@@ -36,6 +36,7 @@ static NSString * const kLBEnabledKey = @"CodaLBEnabled";
 static NSString * const kLBPlayingNowKey = @"CodaLBPlayingNowEnabled";
 static NSString * const kLBThresholdKey = @"CodaLBThresholdPercent";
 static NSString * const kLBLogEnabledKey = @"CodaLBLogEnabled";
+static NSString * const kLBShowFloatingButtonKey = @"CodaLBShowFloatingButton";
 static NSString * const kLBPillCenterXKey = @"CodaLBPillCenterX";
 static NSString * const kLBPillCenterYKey = @"CodaLBPillCenterY";
 static NSString * const kLBPendingKey = @"CodaLBPendingListens";
@@ -200,12 +201,14 @@ static double LBNow(void) {
 - (BOOL)isEnabled;
 - (BOOL)playingNowEnabled;
 - (BOOL)logEnabled;
+- (BOOL)showFloatingButton;
 - (double)thresholdPercent;
 - (NSString *)token;
 - (NSString *)userName;
 - (void)setEnabled:(BOOL)enabled;
 - (void)setPlayingNowEnabled:(BOOL)enabled;
 - (void)setLogEnabled:(BOOL)enabled;
+- (void)setShowFloatingButton:(BOOL)show;
 - (void)setThresholdPercent:(double)percent;
 - (void)validateAndSaveToken:(NSString *)token completion:(void (^)(BOOL ok, NSString *message))completion;
 - (NSString *)statusText;
@@ -225,6 +228,7 @@ static double LBNow(void) {
 @property (nonatomic, strong) UIButton *saveTokenButton;
 @property (nonatomic, strong) UISwitch *enabledSwitch;
 @property (nonatomic, strong) UISwitch *playingNowSwitch;
+@property (nonatomic, strong) UISwitch *showFloatingSwitch;
 @property (nonatomic, strong) UISwitch *logSwitch;
 @property (nonatomic, strong) UITextField *thresholdField;
 @property (nonatomic, strong) UITextView *logView;
@@ -367,6 +371,13 @@ static double LBNow(void) {
     [nowSwitch addTarget:self action:@selector(playingNowChanged:) forControlEvents:UIControlEventValueChanged];
     self.playingNowSwitch = nowSwitch;
     [optionsCard addArrangedSubview:[self rowWithTitle:@"开始播放时发送 playing_now" control:nowSwitch]];
+
+    UISwitch *showFloatingSwitch = [[UISwitch alloc] init];
+    showFloatingSwitch.onTintColor = enabledSwitch.onTintColor;
+    showFloatingSwitch.on = [[CodaLBManager shared] showFloatingButton];
+    [showFloatingSwitch addTarget:self action:@selector(showFloatingChanged:) forControlEvents:UIControlEventValueChanged];
+    self.showFloatingSwitch = showFloatingSwitch;
+    [optionsCard addArrangedSubview:[self rowWithTitle:@"显示悬浮球（关闭后可从 Coda 设置页的 ListenBrainz 进入）" control:showFloatingSwitch]];
 
     UISwitch *logSwitch = [[UISwitch alloc] init];
     logSwitch.onTintColor = enabledSwitch.onTintColor;
@@ -539,6 +550,7 @@ static double LBNow(void) {
 - (void)refreshUI {
     NSString *status = [[CodaLBManager shared] statusText];
     if (![self.statusLabel.text isEqualToString:status]) self.statusLabel.text = status;
+    self.showFloatingSwitch.on = [[CodaLBManager shared] showFloatingButton];
     NSString *logs = [[CodaLBManager shared] logsText];
     if (![self.logView.text isEqualToString:logs]) {
         self.logView.text = logs;
@@ -639,6 +651,11 @@ static double LBNow(void) {
     [self refreshUI];
 }
 
+- (void)showFloatingChanged:(UISwitch *)sender {
+    [[CodaLBManager shared] setShowFloatingButton:sender.isOn];
+    [self refreshUI];
+}
+
 - (void)logChanged:(UISwitch *)sender {
     [[CodaLBManager shared] setLogEnabled:sender.isOn];
     [self refreshUI];
@@ -689,6 +706,18 @@ static double LBNow(void) {
 - (NSString *)appStateLabel;
 - (void)creditCurrentTrackUpToNow;
 - (void)settingsClosedNotification:(NSNotification *)note;
+- (void)updateFloatingButtonVisibility;
+- (void)refreshSettingsEntry;
+- (UIViewController *)findSettingsViewController;
+- (UIViewController *)findSettingsViewControllerIn:(UIViewController *)vc depth:(NSInteger)depth;
+- (BOOL)isSettingsPageViewController:(UIViewController *)vc;
+- (void)collectSettingsMatchesInView:(UIView *)view remaining:(NSUInteger *)remaining found:(NSMutableSet<NSString *> *)found;
+- (UINavigationBar *)findVisibleSettingsNavBar;
+- (UINavigationBar *)findSettingsNavBarInView:(UIView *)view depth:(NSInteger)depth;
+- (void)addFallbackSettingsEntryToNavBar:(UINavigationBar *)bar;
+- (void)removeFallbackSettingsEntryButtons;
+- (void)removeTaggedView:(NSInteger)tag inView:(UIView *)view;
+- (void)settingsEntryTapped:(id)sender;
 - (void)log:(NSString *)format, ...;
 - (void)logError:(NSString *)format, ...;
 - (void)appendLog:(NSString *)message isError:(BOOL)isError;
@@ -719,6 +748,7 @@ static double LBNow(void) {
 @implementation CodaLBManager {
     BOOL _started;
     BOOL _settingsOpen;
+    BOOL _fallbackEntryAdded;
     BOOL _flushingPending;
     double _lastFlushAttempt;
     NSMutableArray<NSString *> *_logLines;
@@ -744,6 +774,7 @@ static double LBNow(void) {
             kLBEnabledKey: @YES,
             kLBPlayingNowKey: @YES,
             kLBLogEnabledKey: @YES,
+            kLBShowFloatingButtonKey: @YES,
             kLBThresholdKey: @50,
         }];
         _logLines = [NSMutableArray arrayWithArray:[d arrayForKey:kLBLogLinesKey] ?: @[]];
@@ -792,6 +823,12 @@ static double LBNow(void) {
 
 - (BOOL)logEnabled {
     return [[NSUserDefaults standardUserDefaults] boolForKey:kLBLogEnabledKey];
+}
+
+- (BOOL)showFloatingButton {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if ([d objectForKey:kLBShowFloatingButtonKey] == nil) return YES;
+    return [d boolForKey:kLBShowFloatingButtonKey];
 }
 
 - (double)thresholdPercent {
@@ -852,6 +889,17 @@ static double LBNow(void) {
         }
     }
     [self postStateChange];
+}
+
+- (void)setShowFloatingButton:(BOOL)show {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    BOOL old = [self showFloatingButton];
+    [d setBool:show forKey:kLBShowFloatingButtonKey];
+    if (old != show) {
+        [self appendLog:(show ? @"悬浮球已显示" : @"悬浮球已隐藏（可从 Coda 设置页的 ListenBrainz 进入）") isError:NO];
+        [self updateFloatingButtonVisibility];
+        [self postStateChange];
+    }
 }
 
 - (void)setThresholdPercent:(double)percent {
@@ -948,6 +996,18 @@ static double LBNow(void) {
     }
 }
 
+- (void)updateFloatingButtonVisibility {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self updateFloatingButtonVisibility]; });
+        return;
+    }
+    CodaLBOverlayWindow *win = self.overlayWindow;
+    if (!win) return;
+    BOOL showButton = [self showFloatingButton];
+    if (win.button) win.button.hidden = !showButton;
+    win.hidden = (!showButton || _settingsOpen);
+}
+
 #pragma mark Lifecycle
 
 - (void)start {
@@ -990,7 +1050,11 @@ static double LBNow(void) {
 
 - (void)tick {
     if (!self.overlayWindow) [self ensureOverlay];
+    [self updateFloatingButtonVisibility];
     [self clampFloatingPillIfNeeded];
+    if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
+        [self refreshSettingsEntry];
+    }
     NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
     [self observeInfo:info];
     double now = LBNow();
@@ -1051,9 +1115,10 @@ static double LBNow(void) {
     };
     [root.view addSubview:btn];
     win.button = btn;
-    win.hidden = NO;
+    win.hidden = YES;
     self.overlayWindow = win;
     [self updateFloatingButtonAppearance];
+    [self updateFloatingButtonVisibility];
 }
 
 - (CGPoint)clampedPillCenter:(CGPoint)c inBounds:(CGRect)b {
@@ -1140,7 +1205,7 @@ static double LBNow(void) {
         return;
     }
     _settingsOpen = YES;
-    if (self.overlayWindow) self.overlayWindow.hidden = YES;
+    [self updateFloatingButtonVisibility];
     CodaLBSettingsViewController *vc = [[CodaLBSettingsViewController alloc] init];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
@@ -1155,10 +1220,194 @@ static double LBNow(void) {
     }
     _settingsOpen = NO;
     self.settingsNav = nil;
-    if (self.overlayWindow) {
-        self.overlayWindow.hidden = NO;
-        [self updateFloatingButtonAppearance];
+    [self updateFloatingButtonVisibility];
+    [self updateFloatingButtonAppearance];
+}
+
+#pragma mark - Coda Settings entry
+
+static const NSInteger kLBSettingsEntryButtonTag = 9202;
+
+- (UIViewController *)findSettingsViewController {
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        if (window == self.overlayWindow) continue;
+        if (!window.rootViewController) continue;
+        UIViewController *found = [self findSettingsViewControllerIn:window.rootViewController depth:0];
+        if (found) return found;
     }
+    return nil;
+}
+
+- (UIViewController *)findSettingsViewControllerIn:(UIViewController *)vc depth:(NSInteger)depth {
+    if (!vc || depth > 12) return nil;
+    if ([self isSettingsPageViewController:vc]) return vc;
+    if (vc.presentedViewController) {
+        UIViewController *found = [self findSettingsViewControllerIn:vc.presentedViewController depth:depth + 1];
+        if (found) return found;
+    }
+    for (UIViewController *child in vc.childViewControllers) {
+        UIViewController *found = [self findSettingsViewControllerIn:child depth:depth + 1];
+        if (found) return found;
+    }
+    return nil;
+}
+
+- (void)collectSettingsMatchesInView:(UIView *)view remaining:(NSUInteger *)remaining found:(NSMutableSet<NSString *> *)found {
+    if (!view || *remaining == 0 || found.count >= 2) return;
+    (*remaining)--;
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[@"通用", @"自定义源管理", @"存储空间", @"运行日志", @"关于",
+                     @"音乐账号", @"退出登录", @"清除缓存", @"同步设置", @"自动混音"];
+    });
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    if ([view isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)view).text;
+        if (t.length > 0) [texts addObject:t];
+    }
+    if ([view isKindOfClass:[UIButton class]]) {
+        NSString *t = [((UIButton *)view) titleForState:UIControlStateNormal];
+        if (t.length > 0) [texts addObject:t];
+    }
+    NSString *ax = view.accessibilityLabel;
+    if (ax.length > 0 && ![texts containsObject:ax]) [texts addObject:ax];
+    for (NSString *t in texts) {
+        for (NSString *kw in keywords) {
+            if ([t containsString:kw]) [found addObject:kw];
+        }
+    }
+    if (found.count >= 2) return;
+    for (UIView *sub in view.subviews) {
+        [self collectSettingsMatchesInView:sub remaining:remaining found:found];
+        if (*remaining == 0 || found.count >= 2) return;
+    }
+}
+
+- (BOOL)isSettingsPageViewController:(UIViewController *)vc {
+    if (!vc || [vc isKindOfClass:[CodaLBSettingsViewController class]]) return NO;
+    if ([vc isKindOfClass:[UINavigationController class]] ||
+        [vc isKindOfClass:[UITabBarController class]] ||
+        [vc isKindOfClass:[UISplitViewController class]]) {
+        return NO;
+    }
+    UIView *view = vc.view;
+    if (!view || !view.window) return NO;
+    UINavigationController *nav = vc.navigationController;
+    if (nav && nav.topViewController != vc) return NO;
+    if (nav && nav.viewControllers.count > 1) return NO;
+
+    NSArray<NSString *> *titles = @[vc.navigationItem.title ?: @"", vc.title ?: @"", nav.navigationBar.topItem.title ?: @""];
+    for (NSString *t in titles) {
+        if ([t containsString:@"设置"] || [[t lowercaseString] containsString:@"settings"]) return YES;
+    }
+
+    NSUInteger remaining = 5000;
+    NSMutableSet<NSString *> *found = [NSMutableSet set];
+    [self collectSettingsMatchesInView:view remaining:&remaining found:found];
+    return found.count >= 2;
+}
+
+- (UINavigationBar *)findVisibleSettingsNavBar {
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        if (window == self.overlayWindow) continue;
+        UINavigationBar *bar = [self findSettingsNavBarInView:window depth:0];
+        if (bar) return bar;
+    }
+    return nil;
+}
+
+- (UINavigationBar *)findSettingsNavBarInView:(UIView *)view depth:(NSInteger)depth {
+    if (!view || depth > 12) return nil;
+    if ([view isKindOfClass:[UINavigationBar class]]) {
+        UINavigationBar *bar = (UINavigationBar *)view;
+        if (!bar.hidden && bar.window && !bar.backItem) {
+            NSString *title = bar.topItem.title ?: @"";
+            if ([title containsString:@"设置"] || [[title lowercaseString] containsString:@"settings"]) return bar;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        UINavigationBar *bar = [self findSettingsNavBarInView:sub depth:depth + 1];
+        if (bar) return bar;
+    }
+    return nil;
+}
+
+- (void)addFallbackSettingsEntryToNavBar:(UINavigationBar *)bar {
+    for (UIView *sub in bar.subviews) {
+        if (sub.tag == kLBSettingsEntryButtonTag) {
+            sub.hidden = NO;
+            _fallbackEntryAdded = YES;
+            return;
+        }
+    }
+    UIButton *entry = [UIButton buttonWithType:UIButtonTypeSystem];
+    entry.tag = kLBSettingsEntryButtonTag;
+    [entry setTitle:@"ListenBrainz" forState:UIControlStateNormal];
+    entry.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+    [entry sizeToFit];
+    CGFloat width = MAX(104.0, entry.bounds.size.width + 6.0);
+    entry.frame = CGRectMake(12.0, 0.0, width, 44.0);
+    entry.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    [entry addTarget:self action:@selector(settingsEntryTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [bar addSubview:entry];
+    _fallbackEntryAdded = YES;
+}
+
+- (void)removeTaggedView:(NSInteger)tag inView:(UIView *)view {
+    if (!view) return;
+    for (UIView *sub in [view.subviews copy]) {
+        if (sub.tag == tag) {
+            [sub removeFromSuperview];
+        } else {
+            [self removeTaggedView:tag inView:sub];
+        }
+    }
+}
+
+- (void)removeFallbackSettingsEntryButtons {
+    if (!_fallbackEntryAdded) return;
+    _fallbackEntryAdded = NO;
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        [self removeTaggedView:kLBSettingsEntryButtonTag inView:window];
+    }
+}
+
+- (void)refreshSettingsEntry {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshSettingsEntry]; });
+        return;
+    }
+    UIViewController *settingsVC = [self findSettingsViewController];
+    if (settingsVC) {
+        UINavigationItem *navItem = settingsVC.navigationItem;
+        BOOL hasButton = NO;
+        for (UIBarButtonItem *item in navItem.leftBarButtonItems) {
+            if ([item.title isEqualToString:@"ListenBrainz"]) { hasButton = YES; break; }
+        }
+        if (!hasButton) {
+            UIBarButtonItem *entry = [[UIBarButtonItem alloc] initWithTitle:@"ListenBrainz"
+                                                                      style:UIBarButtonItemStylePlain
+                                                                     target:self
+                                                                     action:@selector(settingsEntryTapped:)];
+            NSMutableArray<UIBarButtonItem *> *left = [navItem.leftBarButtonItems mutableCopy] ?: [NSMutableArray array];
+            [left addObject:entry];
+            navItem.leftBarButtonItems = left;
+        }
+        if (_fallbackEntryAdded) [self removeFallbackSettingsEntryButtons];
+        return;
+    }
+
+    UINavigationBar *bar = [self findVisibleSettingsNavBar];
+    if (!bar) {
+        if (_fallbackEntryAdded) [self removeFallbackSettingsEntryButtons];
+        return;
+    }
+    [self addFallbackSettingsEntryToNavBar:bar];
+}
+
+- (void)settingsEntryTapped:(id)sender {
+    [self openSettings];
 }
 
 #pragma mark Playback monitoring

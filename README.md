@@ -13,10 +13,12 @@
 - 离线失败的单条记录进入待重试队列（最多 80 条），联网/重启/回到前台/登录成功时自动重试。
 - 屏幕右侧有一个可拖动的 **LB** 悬浮球，点开设置面板：
   - 粘贴 ListenBrainz User Token 并在线校验保存；
-  - 开关自动上报、`playing_now`、调试日志；
+  - 开关自动上报、`playing_now`、调试日志、显示悬浮球；
   - 修改上报门槛百分比；
   - 查看当前播放/已听秒数/门槛/最近错误；
   - 查看、复制、清空最近 300 条调试日志（同时写入 `NSLog`，前缀 `[CodaLB]`）。
+- Coda 设置页入口（v1.2.0）：在 Coda 设置页左上角导航栏显示 **ListenBrainz** 按钮，点击直接打开本设置面板；SwiftUI 设置表单无法可靠插入原生行，因此与 CodaTweak 的「x插件」相同，采用导航栏入口。若同时注入 CodaTweak，两个入口会并列显示。
+- 悬浮球开关（v1.2.0）：在设置面板的「上报设置」中可关闭「显示悬浮球」（默认开启），关闭后仍可随时从 Coda 设置页的 ListenBrainz 入口进入。
 
 ## 编译
 
@@ -49,7 +51,7 @@ python3 inject/inject_lb.py 官方Coda.ipa 输出.ipa CodaListenBrainz.dylib \
 
 ## 使用
 
-1. 打开 Coda，点击右侧悬浮的 **LB** 小圆球。
+1. 打开 Coda，点击右侧悬浮的 **LB** 小圆球，或者进入 Coda 的「设置」页点左上角 **ListenBrainz**。
 2. 粘贴 ListenBrainz User Token（`listenbrainz.org/settings` 的 User token 一栏），点「校验并保存 Token」。
 3. 播放任意平台的歌曲：
    - 日志出现 `检测到曲目` → `▶ 开始播放`，随后 `playing_now 成功`；
