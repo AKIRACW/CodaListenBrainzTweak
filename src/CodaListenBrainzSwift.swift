@@ -17,18 +17,93 @@ final class CodaLBSettingsHost: NSObject {
 
 private var LBManager: CodaLBManager { CodaLBManager.lbShared() }
 
-private func lbRGB(_ hex: Int, _ alpha: Double = 1.0) -> Color {
-    Color(red: Double((hex >> 16) & 0xFF) / 255.0,
-          green: Double((hex >> 8) & 0xFF) / 255.0,
-          blue: Double(hex & 0xFF) / 255.0,
-          opacity: alpha)
-}
-
 private func lbHexColor(_ hex: Int, _ alpha: CGFloat = 1.0) -> UIColor {
     UIColor(red: CGFloat((hex >> 16) & 0xFF) / 255.0,
             green: CGFloat((hex >> 8) & 0xFF) / 255.0,
             blue: CGFloat(hex & 0xFF) / 255.0,
             alpha: alpha)
+}
+
+/// Maps the palette's fixed light-mode hexes to dark-mode equivalents.
+private func lbDarkVariant(for hex: Int) -> Int {
+    switch hex {
+    // Text
+    case 0x12161E: return 0xF5F8FD
+    case 0x151A24: return 0xF2F5FA
+    case 0x1C2430: return 0xE9EEF7
+    case 0x2B3140: return 0xDDE4EF
+    case 0x2F3745: return 0xDCE3EE
+    case 0x343C4A: return 0xE3E9F2
+    // Accents and semantic status colors
+    case 0x3F78D8: return 0x6B9BFF
+    case 0x4C7DF0: return 0x7BA4FF
+    case 0x4B3FA8: return 0x6B5FD6
+    case 0x39B56A: return 0x55D488
+    case 0x2D9C55: return 0x4FD07C
+    case 0x2D8B57: return 0x58D08A
+    case 0x2FA35B: return 0x54D488
+    case 0x2F6B47: return 0xA6E6BC
+    case 0xC04D4D: return 0xFF7E7E
+    case 0xB26B00: return 0xFFC46B
+    case 0x7A5200: return 0xFFD9A0
+    case 0x7C4DFF: return 0x9C7BFF
+    case 0xE8546B: return 0xFF7D92
+    case 0x98A0AE: return 0x8E99AC
+    // Page background gradient
+    case 0xEDF4FF: return 0x0C1220
+    case 0xF8FAFF: return 0x141B2B
+    case 0xF6F8FC: return 0x0D131E
+    // Secondary fills / soft badges
+    case 0xF1F3F8, 0xF2F4F8, 0xF0F2F7: return 0x232A37
+    case 0xEFEFF4: return 0x262C39
+    case 0xEEF3FF: return 0x18243A
+    // Borders, dividers, chart grids and tracks
+    case 0xEDF0F6: return 0x2C3647
+    case 0xE7EAF0: return 0x343D4E
+    case 0xEEF0F4: return 0x2E3644
+    case 0xD5DAE5: return 0x3A4456
+    case 0xD9DEE8: return 0x343D4E
+    case 0xE1E5ED: return 0x2E3746
+    case 0xDDE2EA: return 0x303949
+    // Soft status banners
+    case 0xE8F5EC: return 0x163323
+    case 0xEAF6EE: return 0x153022
+    case 0xFFF7E8: return 0x34281A
+    case 0xFFF3D9: return 0x3A2C15
+    // Chart bars and axis labels
+    case 0xCDD4DF: return 0x4B566A
+    case 0x8A93A3, 0x7E8796: return 0x9AA6B8
+    default: return hex
+    }
+}
+
+private func lbRGB(_ hex: Int, _ alpha: Double = 1.0) -> Color {
+    Color(uiColor: UIColor { traits in
+        let resolved = traits.userInterfaceStyle == .dark ? lbDarkVariant(for: hex) : hex
+        return lbHexColor(resolved, CGFloat(alpha))
+    })
+}
+
+private func lbDynamicColor(light: Int, dark: Int, lightAlpha: CGFloat = 1.0, darkAlpha: CGFloat = 1.0) -> Color {
+    Color(uiColor: UIColor { traits in
+        let darkMode = traits.userInterfaceStyle == .dark
+        return lbHexColor(darkMode ? dark : light, darkMode ? darkAlpha : lightAlpha)
+    })
+}
+
+/// Semantic surfaces that adapt to the system light/dark appearance.
+private enum LBTheme {
+    /// Card / sheet surface.
+    static let card = lbDynamicColor(light: 0xFFFFFF, dark: 0x1B212C)
+    /// Slightly raised surface nested inside a card.
+    static let raised = lbDynamicColor(light: 0xFFFFFF, dark: 0x2C3647)
+    /// Keep the purple/orange ListenBrainz mark readable on a light tile.
+    static let logoTile = lbDynamicColor(light: 0xFFFFFF, dark: 0xE8ECF5)
+    /// Strong blue behind white text (keeps enough contrast in dark mode).
+    static let accentFill = lbDynamicColor(light: 0x3F78D8, dark: 0x3A66C8)
+    static let cardShadow = Color(uiColor: UIColor { traits in
+        UIColor.black.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.38 : 0.05)
+    })
 }
 
 private func lbFormatCount(_ value: Int) -> String {
@@ -222,8 +297,12 @@ private struct CodaLBRootView: View {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(lbRGB(0xF1F3F8))
+                        .fill(LBTheme.logoTile)
                         .frame(width: 40, height: 40)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color.primary.opacity(0.10), lineWidth: 0.8)
+                        )
                     ListenBrainzMarkView()
                         .frame(width: 20, height: 22)
                 }
@@ -289,7 +368,7 @@ private struct CodaLBRootView: View {
                 HStack(spacing: 12) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(Color.white)
+                            .fill(LBTheme.logoTile)
                             .frame(width: 38, height: 38)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -374,7 +453,7 @@ private struct CodaLBRootView: View {
 
     private var footerSection: some View {
         Section {
-            Text("CodaListenBrainz v1.5.0 · 三指长按任意位置进入设置")
+            Text("CodaListenBrainz v1.5.1 · 三指长按任意位置进入设置")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity, alignment: .center)
@@ -801,7 +880,7 @@ private final class CodaLBStatsStore: ObservableObject {
     private static func requestHeaders(token: String) -> [String: String] {
         var headers: [String: String] = [
             "Accept": "application/json",
-            "User-Agent": "CodaListenBrainzTweak/1.5.0"
+            "User-Agent": "CodaListenBrainzTweak/1.5.1"
         ]
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
@@ -1201,7 +1280,7 @@ private struct CodaLBStatsView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
                             .background(
-                                Capsule().fill(selected ? lbRGB(0x4B3FA8) : Color.white.opacity(0.88))
+                                Capsule().fill(selected ? lbRGB(0x4B3FA8) : LBTheme.card.opacity(0.88))
                             )
                             .overlay(
                                 Capsule().stroke(
@@ -1243,7 +1322,7 @@ private struct CodaLBStatsView: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.white.opacity(0.85))
+                .fill(LBTheme.card.opacity(0.85))
         )
     }
 
@@ -1313,7 +1392,7 @@ private struct CodaLBStatsView: View {
                 .font(.subheadline.weight(.semibold))
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-                .background(Capsule().fill(lbRGB(0x3F78D8)))
+                .background(Capsule().fill(LBTheme.accentFill))
                 .foregroundStyle(.white)
             }
             .buttonStyle(.plain)
@@ -1324,7 +1403,7 @@ private struct CodaLBStatsView: View {
         .padding(.horizontal, 18)
         .background(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Color.white)
+                .fill(LBTheme.card)
         )
     }
 
@@ -1345,7 +1424,7 @@ private struct CodaLBStatsView: View {
         .padding(.horizontal, 18)
         .background(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Color.white)
+                .fill(LBTheme.card)
         )
     }
 
@@ -1443,8 +1522,8 @@ private struct TimeInsightCard: View {
         .padding(18)
         .background(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Color.white)
-                .shadow(color: Color.black.opacity(0.05), radius: 18, x: 0, y: 8)
+                .fill(LBTheme.card)
+                .shadow(color: LBTheme.cardShadow, radius: 18, x: 0, y: 8)
         )
         .onAppear {
             if !didChooseInitial {
@@ -1648,7 +1727,7 @@ private struct TimeInsightCard: View {
         .padding(.vertical, 10)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.white)
+                .fill(LBTheme.raised)
         )
     }
 
@@ -1774,8 +1853,8 @@ private struct ListenerTagCard: View {
         .padding(18)
         .background(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Color.white)
-                .shadow(color: Color.black.opacity(0.05), radius: 18, x: 0, y: 8)
+                .fill(LBTheme.card)
+                .shadow(color: LBTheme.cardShadow, radius: 18, x: 0, y: 8)
         )
     }
 
@@ -1990,8 +2069,8 @@ private struct TrendCard: View {
         .padding(18)
         .background(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Color.white)
-                .shadow(color: Color.black.opacity(0.05), radius: 18, x: 0, y: 8)
+                .fill(LBTheme.card)
+                .shadow(color: LBTheme.cardShadow, radius: 18, x: 0, y: 8)
         )
     }
 
@@ -2197,8 +2276,8 @@ private struct LBRankingCard: View {
         .padding(18)
         .background(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Color.white)
-                .shadow(color: Color.black.opacity(0.05), radius: 18, x: 0, y: 8)
+                .fill(LBTheme.card)
+                .shadow(color: LBTheme.cardShadow, radius: 18, x: 0, y: 8)
         )
     }
 }
@@ -2260,8 +2339,8 @@ private struct RecentListensCard: View {
         .padding(18)
         .background(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Color.white)
-                .shadow(color: Color.black.opacity(0.05), radius: 18, x: 0, y: 8)
+                .fill(LBTheme.card)
+                .shadow(color: LBTheme.cardShadow, radius: 18, x: 0, y: 8)
         )
     }
 }

@@ -28,7 +28,7 @@
 #import <objc/runtime.h>
 #import <math.h>
 
-static NSString * const kLBVersion = @"1.5.0";
+static NSString * const kLBVersion = @"1.5.1";
 static NSString * const kLBClientName = @"coda-listenbrainz-tweak";
 
 static NSString * const kLBTokenKey = @"CodaLBToken";
@@ -209,7 +209,12 @@ static double LBNow(void) {
 
     // Subtle outer edge so the glass button stays legible on white backgrounds.
     UIBezierPath *edge = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(self.bounds, 0.5, 0.5)];
-    [[UIColor colorWithWhite:0.0 alpha:0.10] setStroke];
+    UIColor *edgeColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traitCollection) {
+        return traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.26]
+            : [UIColor colorWithWhite:0.0 alpha:0.10];
+    }];
+    [edgeColor setStroke];
     edge.lineWidth = 1.0;
     [edge stroke];
 
@@ -326,8 +331,15 @@ static double LBNow(void) {
                             [glass.effect isKindOfClass:NSClassFromString(@"UIGlassEffect")]);
         UIView *tint = [[UIView alloc] initWithFrame:glass.contentView.bounds];
         tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        tint.backgroundColor = [UIColor colorWithRed:0.90 green:0.94 blue:1.0
-                                                alpha:(nativeGlass ? 0.06 : 0.24)];
+        tint.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traitCollection) {
+            BOOL dark = traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+            if (dark) {
+                return [UIColor colorWithRed:0.16 green:0.20 blue:0.30
+                                       alpha:(nativeGlass ? 0.10 : 0.42)];
+            }
+            return [UIColor colorWithRed:0.90 green:0.94 blue:1.0
+                                   alpha:(nativeGlass ? 0.06 : 0.24)];
+        }];
         tint.userInteractionEnabled = NO;
         [glass.contentView addSubview:tint];
         [self addSubview:glass];
