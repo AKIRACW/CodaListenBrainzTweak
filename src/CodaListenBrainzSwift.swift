@@ -112,10 +112,13 @@ private final class CodaLBSettingsModel: ObservableObject {
 
     func refreshStatus() {
         let m = LBManager
-        statusText = m.statusText
-        userName = m.userName
-        if m.token != token && !validating {
-            token = m.token
+        let nextStatus = m.statusText
+        if statusText != nextStatus {
+            statusText = nextStatus
+        }
+        let nextUser = m.userName
+        if userName != nextUser && !validating {
+            userName = nextUser
         }
     }
 
