@@ -25,7 +25,7 @@ jobs:
             -fobjc-arc -O2 -Wall \
             -o CodaListenBrainz.dylib src/CodaListenBrainz.m \
             -framework UIKit -framework Foundation \
-            -framework MediaPlayer -framework QuartzCore
+            -framework MediaPlayer -framework QuartzCore -framework CoreGraphics
           file CodaListenBrainz.dylib
           otool -L CodaListenBrainz.dylib
           otool -l CodaListenBrainz.dylib | grep -A2 LC_ID_DYLIB
