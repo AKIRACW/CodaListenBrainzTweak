@@ -615,11 +615,12 @@ private struct LBDay: Codable, Identifiable, Hashable {
 }
 
 private struct LBListen: Codable, Identifiable, Hashable {
+    let uid: String
     let listenedAt: Date
     let artist: String
     let track: String
     let release: String?
-    var id: String { "\(listenedAt.timeIntervalSince1970)|\(track)|\(artist)" }
+    var id: String { uid }
 }
 
 private struct LBStatsCache: Codable {
@@ -879,9 +880,12 @@ private final class CodaLBStatsStore: ObservableObject {
                 if track.isEmpty && artist.isEmpty { continue }
                 let releaseRaw = (meta["release_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let release = (releaseRaw?.isEmpty == false) ? releaseRaw : nil
-                let key = "\(Int64(ts))|\(track.lowercased())|\(artist.lowercased())"
+                let insertedAt = (item["inserted_at"] as? NSNumber)?.doubleValue ?? 0
+                let msid = item["recording_msid"] as? String ?? ""
+                let key = "\(Int64(ts))|\(Int64(insertedAt))|\(msid)|\(track.lowercased())|\(artist.lowercased())"
                 if seen.insert(key).inserted {
                     all.append(LBListen(
+                        uid: key,
                         listenedAt: Date(timeIntervalSince1970: ts),
                         artist: artist.isEmpty ? "未知歌手" : artist,
                         track: track.isEmpty ? "未知歌曲" : track,
@@ -902,7 +906,7 @@ private final class CodaLBStatsStore: ObservableObject {
                 hitCap = false
                 break
             }
-            let nextMax = floor(oldestTs) - 1.0
+            let nextMax = floor(oldestTs) + 1.0
             if let previousMax = maxTs, nextMax >= previousMax {
                 hitCap = false
                 break
