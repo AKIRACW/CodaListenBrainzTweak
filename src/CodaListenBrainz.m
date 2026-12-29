@@ -268,16 +268,24 @@ static double LBNow(void) {
 
     // Status card
     [stack addArrangedSubview:[self sectionLabel:@"状态"]];
+    UIView *statusBox = [[UIView alloc] init];
+    statusBox.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    statusBox.layer.cornerRadius = 12.0;
+    statusBox.layer.masksToBounds = YES;
     UILabel *status = [[UILabel alloc] init];
+    status.translatesAutoresizingMaskIntoConstraints = NO;
     status.numberOfLines = 0;
     status.font = [UIFont monospacedSystemFontOfSize:12.5 weight:UIFontWeightRegular];
     status.textColor = [UIColor labelColor];
-    status.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    status.layer.cornerRadius = 12.0;
-    status.layer.masksToBounds = YES;
-    status.layoutMargins = UIEdgeInsetsMake(12, 12, 12, 12);
+    [statusBox addSubview:status];
+    [NSLayoutConstraint activateConstraints:@[
+        [status.topAnchor constraintEqualToAnchor:statusBox.topAnchor constant:12],
+        [status.bottomAnchor constraintEqualToAnchor:statusBox.bottomAnchor constant:-12],
+        [status.leadingAnchor constraintEqualToAnchor:statusBox.leadingAnchor constant:12],
+        [status.trailingAnchor constraintEqualToAnchor:statusBox.trailingAnchor constant:-12],
+    ]];
     self.statusLabel = status;
-    [stack addArrangedSubview:status];
+    [stack addArrangedSubview:statusBox];
 
     // Token card
     [stack addArrangedSubview:[self sectionLabel:@"ListenBrainz 账号"]];
@@ -588,7 +596,9 @@ static double LBNow(void) {
 }
 
 - (void)toggleTokenVisibility {
+    NSString *text = self.tokenField.text;
     self.tokenField.secureTextEntry = !self.tokenField.secureTextEntry;
+    self.tokenField.text = text;
     [self.showTokenButton setTitle:self.tokenField.secureTextEntry ? @"显示" : @"隐藏" forState:UIControlStateNormal];
 }
 
@@ -671,6 +681,34 @@ static double LBNow(void) {
 @property (nonatomic, strong) CodaLBOverlayWindow *overlayWindow;
 @property (nonatomic, weak) UINavigationController *settingsNav;
 @property (nonatomic, copy) NSString *lastError;
+- (void)tick;
+- (void)appDidBecomeActive:(NSNotification *)note;
+- (void)settingsClosedNotification:(NSNotification *)note;
+- (void)log:(NSString *)format, ...;
+- (void)logError:(NSString *)format, ...;
+- (void)appendLog:(NSString *)message isError:(BOOL)isError;
+- (void)postStateChange;
+- (void)updateFloatingButtonAppearance;
+- (void)ensureOverlay;
+- (CGPoint)clampedPillCenter:(CGPoint)c inBounds:(CGRect)b;
+- (void)clampFloatingPillIfNeeded;
+- (void)floatingButtonMovedToCenter:(CGPoint)center;
+- (UIWindowScene *)activeWindowScene;
+- (UIViewController *)topPresentingViewController;
+- (void)finishCurrentTrackWithReason:(NSString *)reason;
+- (double)thresholdSecondsForTrack:(CodaLBTrackState *)track;
+- (void)sendPlayingNowIfNeededForTrack:(CodaLBTrackState *)track;
+- (void)maybeSubmitCurrentTrack;
+- (NSDictionary *)itemForTrack:(CodaLBTrackState *)track playedNow:(BOOL)playedNow listenedAt:(NSInteger)listenedAt;
+- (void)submitListenType:(NSString *)type
+                    item:(NSDictionary *)item
+                   label:(NSString *)label
+                isSingle:(BOOL)isSingle
+       enqueueOnFailure:(BOOL)enqueueOnFailure
+              completion:(void (^)(BOOL ok, NSString *detail))completion;
+- (void)enqueuePendingItem:(NSDictionary *)item label:(NSString *)label;
+- (NSString *)labelForPendingItem:(NSDictionary *)item;
+- (void)flushPendingQueue;
 @end
 
 @implementation CodaLBManager {
@@ -1005,6 +1043,13 @@ static double LBNow(void) {
 
 - (void)clampFloatingPillIfNeeded {
     if (!self.overlayWindow || !self.overlayWindow.button) return;
+    UIWindowScene *scene = [self activeWindowScene];
+    if (scene) {
+        CGRect sceneBounds = scene.coordinateSpace.bounds;
+        if (!CGRectEqualToRect(self.overlayWindow.frame, sceneBounds)) {
+            self.overlayWindow.frame = sceneBounds;
+        }
+    }
     CGRect b = self.overlayWindow.bounds;
     CGPoint c = self.overlayWindow.button.center;
     CGPoint clamped = [self clampedPillCenter:c inBounds:b];
@@ -1205,17 +1250,18 @@ static double LBNow(void) {
 
     double dt = now - cur.lastObservedAt;
     if (dt < 0) dt = 0;
-    if (dt > 3.0) dt = 1.0; // suspended/resumed gap: do not count a long pause
+    if (dt > 5.0) {
+        // App was suspended/throttled: if playback progressed use elapsed
+        // delta, otherwise count only a single tick.
+        double elapsedDelta = elapsed - cur.lastElapsed;
+        dt = (elapsedDelta > 0 && elapsedDelta < 3600) ? MIN(elapsedDelta, 600.0) : 1.0;
+    }
 
-    BOOL progressed = elapsed > cur.lastElapsed + 0.005;
-    if (progressed) cur.lastProgressAt = now;
-    BOOL stillProgressing = (now - cur.lastProgressAt) <= 3.0;
-
-    if (ratePlaying && stillProgressing) {
+    if (ratePlaying) {
         cur.listenedSeconds += dt;
     }
-    cur.lastElapsed = elapsed;
     cur.lastObservedAt = now;
+    cur.lastElapsed = elapsed;
 
     [self maybeSubmitCurrentTrack];
 }
