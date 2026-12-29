@@ -527,7 +527,7 @@ private enum LBTimeRange: String, CaseIterable, Identifiable {
 
     func previousBounds(now: Date) -> (start: Date, end: Date)? {
         let cal = Calendar.current
-        guard let current = bounds(now: now), let start = current.start, let end = current.end else {
+        guard let start = bounds(now: now).start, let end = bounds(now: now).end else {
             return nil
         }
         switch self {
@@ -558,11 +558,10 @@ private enum LBTimeRange: String, CaseIterable, Identifiable {
     }
 
     func subtitle(now: Date) -> String {
-        let cal = Calendar.current
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
         f.dateFormat = "M/d"
-        guard let current = bounds(now: now), let start = current.start, let end = current.end else {
+        guard let start = bounds(now: now).start, let end = bounds(now: now).end else {
             return "全部历史"
         }
         let isCurrentPeriod = (self == .thisWeek || self == .thisMonth || self == .thisYear)
@@ -649,6 +648,10 @@ private struct LBStatsCache: Codable {
 
     var sourceLabel: String {
         isComplete ? "ListenBrainz 全量记录" : "ListenBrainz 部分记录"
+    }
+
+    var compareTitle: String {
+        (LBTimeRange(rawValue: range) ?? .thisMonth).compareTitle
     }
 }
 
