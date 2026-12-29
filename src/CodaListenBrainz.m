@@ -287,7 +287,7 @@ static double LBNow(void) {
             @try {
                 id obj = [[glassClass alloc] init];
                 if ([obj isKindOfClass:[UIVisualEffect class]]) {
-                    if ([obj respondsToSelector:@selector(setInteractive:)]) {
+                    if ([obj respondsToSelector:NSSelectorFromString(@"setInteractive:")]) {
                         [obj setValue:@YES forKey:@"interactive"];
                     }
                     effect = (UIVisualEffect *)obj;
@@ -322,9 +322,12 @@ static double LBNow(void) {
         glass.userInteractionEnabled = NO;
         glass.clipsToBounds = YES;
         glass.layer.cornerCurve = kCACornerCurveCircular;
+        BOOL nativeGlass = (NSClassFromString(@"UIGlassEffect") != nil &&
+                            [glass.effect isKindOfClass:NSClassFromString(@"UIGlassEffect")]);
         UIView *tint = [[UIView alloc] initWithFrame:glass.contentView.bounds];
         tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        tint.backgroundColor = [UIColor colorWithRed:0.82 green:0.88 blue:1.0 alpha:0.08];
+        tint.backgroundColor = [UIColor colorWithRed:0.90 green:0.94 blue:1.0
+                                                alpha:(nativeGlass ? 0.06 : 0.24)];
         tint.userInteractionEnabled = NO;
         [glass.contentView addSubview:tint];
         [self addSubview:glass];
