@@ -11,29 +11,36 @@
 - 防冷启动残留：前台冷启动时只有看到 `elapsedPlaybackTime` 真正前进后才认为开始播放，避免把上次残留的 NowPlaying 信息误报。
 - 后台播放支持（v1.1.0）：应用在后台时若 NowPlaying 的播放速率 `rate > 0`，即使 `elapsedPlaybackTime` 暂未推进也判定为开始播放；已听时长改按墙钟时间累计，并在切歌/暂停/清空时补记上次回调到当前的时间，后台自动切歌也能正常提交 `playing_now` 和 `single`。
 - 离线失败的单条记录进入待重试队列（最多 80 条），联网/重启/回到前台/登录成功时自动重试。
-- 屏幕右侧有一个可拖动的 **ListenBrainz 液体玻璃圆形按钮**（v1.5.0）：优先使用系统 `UIGlassEffect`（iOS 26+），低版本以 `UIBlurEffect` + 高光/折光边框模拟液态玻璃；内部为官方紫/橙双色图标，右下角小圆点表示状态：灰=未配置、粉=已配置、红=最近请求失败；悬浮球可在设置中关闭。
+- 屏幕右侧有一个可拖动的 **ListenBrainz 液体玻璃圆形按钮**（v2.0.0 加大到 64pt 并支持自由拖动、松手吸边与位置记忆）：优先使用系统 `UIGlassEffect`（iOS 26+），低版本以 `UIBlurEffect` + 高光/折光边框模拟液态玻璃；内部为官方紫/橙双色图标，右下角小圆点表示状态：灰=未配置、粉=已配置、红=最近请求失败；悬浮球可在设置中关闭。
 - **SwiftUI 设置页（v1.4.0）**：入口改为 **三指长按约 0.8 秒**（Coda 前台任意位置），不再向 Coda 设置页导航栏插入按钮，避免与 Coda 原有左上角按钮冲突。设置页支持：
   - 粘贴 ListenBrainz User Token 并在线校验保存，显示当前登录用户名；
   - 开关自动上报、`playing_now`、调试日志、显示悬浮球；
   - 滑杆调整上报门槛百分比（1–100%）；
   - 查看当前播放/已听秒数/门槛/最近错误；
   - 查看、复制、清空最近 300 条调试日志（同时写入 `NSLog`，前缀 `[CodaLB]`）。
-- **音乐库「更多」菜单入口（v1.6.0，免改 Coda 源码）**：通过运行时 hook `UIMenu` / `UIContextMenuConfiguration`，在 91vrvd/Coda 音乐库页右上角「…」更多菜单（我的收藏 / 播放排行 / 网易云播客 / 听歌报告）末尾追加「ListenBrainz 播放上报」，点击直接打开本插件设置页；原有的悬浮球与三指长按入口继续保留。
-- **深浅色自适应（v1.5.1）**：SwiftUI 设置页、收听洞察统计页、图表与日志页以及液体玻璃悬浮球均改为动态配色，跟随系统浅色/深色外观自动切换（页面背景、卡片、文字、描边、图表网格、时间范围胶囊与状态提示都会在深色模式下同步适配）。
-- **收听洞察（v1.5.0）**：在 ListenBrainz 设置页进入「收听数据 → 收听洞察」，支持 **本周 / 本月 / 今年 / 上周 / 上月 / 去年 / 全部** 七个 ListenBrainz 时间范围切换（默认本月，选择会记住）；切范围时立即展示该范围上次缓存，不自动联网。所有统计均基于 **ListenBrainz 全量收听记录**（分页拉取全部历史，不再只取最近 100 条）本地聚合，一次更新同时生成全部时间范围的缓存：
-  - 收听时段环形图（早晨/下午/晚间/深夜）+ 2×2 图例 + 选中时段详情（次数、占比、全部累计）；
-  - 收听人格标签卡与四轴雷达图；
-  - 各范围对应的趋势卡：本周/上周按天、本月/上月按天（整月）、今年/去年按月、全部按年份；含本期/日均(月均/年均)/全部累计指标块、较上期变化、柱状图与 3 期均值折线；
-  - 所选范围的最常听歌手排行、最常听歌曲排行、最近收听列表。
-  - **默认只展示本地缓存数据**（按范围缓存在 `Library/Caches/CodaListenBrainz/stats-v2-<用户名>-<range>.json`），不会自动联网；点击统计页右上角刷新按钮才会重新分页拉取 ListenBrainz 全量记录并重算所有范围。若历史记录超过 10000 条会停止翻页并标注「部分记录」。
+- **纯 Swift 重写（v2.0.0）**：管理、NowPlaying 监听、后台播放统计、ListenBrainz API、待重试队列、悬浮球、三指长按与 SwiftUI 页面全部改为 Swift 实现，dylib 不再包含 Objective-C 源码；通过链接器 `-init _CodaLBInit` 在加载时启动。
+- **不再注入 Coda 菜单（v2.0.0）**：v1.6.0 尝试过运行时 hook 音乐库「更多」菜单，但实测菜单项未出现，v2.0.0 已移除该 hook；入口保持为 **三指长按 0.8 秒**与 **悬浮球**。
+- **深浅色自适应（v1.5.1）**：SwiftUI 设置页、收听洞察统计页、图表与日志页以及液体玻璃悬浮球均改为动态配色，跟随系统浅色/深色外观自动切换。
+- **收听洞察（v2.0.0，按 ListenBrainz 统计页重做）**：在 ListenBrainz 设置页进入「收听数据 → 收听洞察」，支持 **本周 / 本月 / 今年 / 上周 / 上月 / 去年 / 全部** 七个时间范围，默认本月；切换范围立即展示该范围上次缓存，不自动联网。页面使用 SwiftUI 重新实现以下卡片，并跟随系统深浅色：
+  - **Listening Activity**：所选范围柱状图 + 总收听/日均（月均/年均）统计；
+  - **Album Collage**：3 列专辑封面拼贴；
+  - **Top Artists / Top Albums / Top Tracks**：排行列表，歌手、专辑与歌曲均带图片（可展开全部 Top 10）；
+  - **Daily Activity**：7×24 星期×小时热力图；
+  - **Artist Activity**：Top 歌手柱状图；
+  - **Music By Decade**：发行年代柱状图（记录含发行年份时展示）；
+  - **Artist Evolution**：Top 5 歌手堆叠面积趋势图；
+  - **Genre Activity**：流派环形图（记录含流派标签时展示）；
+  - **Recent Listens**：最近收听列表。
+  - **图片策略**：刷新时优先读取 Coda 本机缓存（`Application Support/.../playback-history.json`、`ListeningLog/*.json` 中的专辑封面 URL，再去 `Library/Caches/<bundle>/images/` 按 Coda ImageCache 的 MD5 文件读取）；Coda 中没有的封面优先使用 ListenBrainz 的 `release_mbid`（Cover Art Archive），并按需从 iTunes Search 补全歌手/专辑封面，缓存到插件自己的 `Library/Caches/CodaListenBrainz/artwork/`，再次进入可离线展示。
+  - **默认只展示本地缓存数据**（按范围缓存在 `Library/Caches/CodaListenBrainz/stats-v2-<用户名>-<range>.json`），不会自动联网；点击统计页右上角刷新按钮才会重新分页拉取 ListenBrainz 全量记录（最多 30 页×1000 条）并重算所有范围。
 
 ## 编译
 
-GitHub Actions（`.github/workflows/build.yml`）使用 `macos-15` 编译 arm64 / 最低 iOS 16.0 的 dylib，产物 `CodaListenBrainz.dylib`：先用 `clang` 编译 Objective-C 管理器（`src/CodaListenBrainz.m`），再用 `swiftc -emit-library` 把 `src/CodaListenBrainzSwift.swift`（SwiftUI 设置页/日志/收听洞察）与 ObjC 目标文件链接为单个动态库，链接 UIKit / SwiftUI / Combine / Foundation / MediaPlayer / QuartzCore / CoreGraphics。Actions 只构建并上传 dylib，不打包 IPA；`inject/` 下的注入脚本仅作为可选工具保留。
+GitHub Actions（`.github/workflows/build.yml`）使用 `macos-15` 编译 arm64 / 最低 iOS 16.0 的 dylib，产物 `CodaListenBrainz.dylib`：纯 Swift 源码 `src/CodaListenBrainzManager.swift`（运行时管理器/NowPlaying hook/液体玻璃悬浮球/三指长按）与 `src/CodaListenBrainzSwift.swift`（SwiftUI 设置页/日志/收听洞察）由 `swiftc -emit-library` 一次性编译链接，`-init _CodaLBInit` 作为 dylib 加载入口；链接 UIKit / SwiftUI / Foundation / MediaPlayer / QuartzCore / CoreGraphics / CryptoKit。Actions 只构建并上传 dylib，不打包 IPA；`inject/` 下的注入脚本仅作为可选工具保留。
 
 ## 下载
 
-前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases) 下载最新版 `CodaListenBrainz.dylib`（当前 v1.6.0）。
+前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.0.0）。
 
 ## 注入与自签
 

@@ -2,18 +2,7 @@ import SwiftUI
 import UIKit
 import Foundation
 import Combine
-
-// MARK: - Entry point for Objective-C
-
-@objc(CodaLBSettingsHost)
-final class CodaLBSettingsHost: NSObject {
-    @objc static func makeController() -> UIViewController {
-        let host = UIHostingController(rootView: CodaLBRootView())
-        host.title = "ListenBrainz"
-        host.view.backgroundColor = UIColor.systemGroupedBackground
-        return host
-    }
-}
+import CryptoKit
 
 private var LBManager: CodaLBManager { CodaLBManager.lbShared() }
 
@@ -258,7 +247,7 @@ private final class CodaLBSettingsModel: ObservableObject {
 
 // MARK: - Root settings view
 
-private struct CodaLBRootView: View {
+struct CodaLBRootView: View {
     @StateObject private var model = CodaLBSettingsModel()
     @Environment(\.dismiss) private var dismiss
     private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
@@ -380,7 +369,7 @@ private struct CodaLBRootView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("收听洞察")
                             .font(.body.weight(.semibold))
-                        Text("查看 ListenBrainz 收听统计、排行与趋势")
+                        Text("按 ListenBrainz 完整样式查看收听统计、排行、封面与趋势")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -453,7 +442,7 @@ private struct CodaLBRootView: View {
 
     private var footerSection: some View {
         Section {
-            Text("CodaListenBrainz v1.6.0 · 音乐库更多菜单 / 三指长按任意位置进入设置")
+            Text("CodaListenBrainz v2.0.0 · SwiftUI 收听洞察 / 三指长按或悬浮球打开设置")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity, alignment: .center)
@@ -527,231 +516,589 @@ private struct CodaLBLogsView: View {
     }
 }
 
+
+
 // MARK: - Stats models
 
-private enum LBTimeRange: String, CaseIterable, Identifiable {
-    case thisWeek = "this_week"
-    case thisMonth = "this_month"
-    case thisYear = "this_year"
+private enum LBTimeRange: String, Codable, CaseIterable, Identifiable {
+    case week = "week"
+    case month = "month"
+    case year = "year"
     case lastWeek = "last_week"
     case lastMonth = "last_month"
     case lastYear = "last_year"
-    case allTime = "all_time"
+    case all = "all"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .thisWeek: return "本周"
-        case .thisMonth: return "本月"
-        case .thisYear: return "今年"
+        case .week: return "本周"
+        case .month: return "本月"
+        case .year: return "今年"
         case .lastWeek: return "上周"
         case .lastMonth: return "上月"
         case .lastYear: return "去年"
-        case .allTime: return "全部"
+        case .all: return "全部"
         }
     }
 
-    var compareTitle: String {
+    var englishTitle: String {
         switch self {
-        case .thisWeek: return "较上周"
-        case .thisMonth: return "较上月"
-        case .thisYear: return "较去年"
-        case .lastWeek: return "较前一周"
-        case .lastMonth: return "较前一月"
-        case .lastYear: return "较前一年"
-        case .allTime: return "全部历史"
+        case .week: return "This Week"
+        case .month: return "This Month"
+        case .year: return "This Year"
+        case .lastWeek: return "Last Week"
+        case .lastMonth: return "Last Month"
+        case .lastYear: return "Last Year"
+        case .all: return "All Time"
         }
     }
 
-    private static func mondayStart(of date: Date, calendar: Calendar) -> Date {
-        let day = calendar.startOfDay(for: date)
-        let weekday = calendar.component(.weekday, from: day) // 1 = Sunday ... 7 = Saturday
-        let daysSinceMonday = (weekday + 5) % 7
-        return calendar.date(byAdding: .day, value: -daysSinceMonday, to: day) ?? day
-    }
-
-    func bounds(now: Date) -> (start: Date?, end: Date?) {
+    func interval(now: Date = Date()) -> (start: Date?, end: Date?) {
         let cal = Calendar.current
-        let comps = cal.dateComponents([.year, .month], from: now)
-        let year = comps.year ?? 2026
-        let monthStart = cal.date(from: DateComponents(year: year, month: comps.month ?? 1, day: 1))
-            ?? cal.startOfDay(for: now)
-        let nextMonthStart = cal.date(byAdding: .month, value: 1, to: monthStart) ?? monthStart
-        let yearStart = cal.date(from: DateComponents(year: year, month: 1, day: 1))
-            ?? cal.startOfDay(for: now)
-        let nextYearStart = cal.date(byAdding: .year, value: 1, to: yearStart) ?? yearStart
-
+        let nowStart = cal.startOfDay(for: now)
         switch self {
-        case .thisWeek:
-            let start = Self.mondayStart(of: now, calendar: cal)
-            return (start, cal.date(byAdding: .day, value: 7, to: start))
-        case .thisMonth:
-            return (monthStart, nextMonthStart)
-        case .thisYear:
-            return (yearStart, nextYearStart)
-        case .lastWeek:
-            let start = Self.mondayStart(of: now, calendar: cal)
-            return (cal.date(byAdding: .day, value: -7, to: start), start)
-        case .lastMonth:
-            let start = cal.date(byAdding: .month, value: -1, to: monthStart) ?? monthStart
-            return (start, monthStart)
-        case .lastYear:
-            let start = cal.date(byAdding: .year, value: -1, to: yearStart) ?? yearStart
-            return (start, yearStart)
-        case .allTime:
+        case .all:
             return (nil, nil)
-        }
-    }
-
-    func previousBounds(now: Date) -> (start: Date, end: Date)? {
-        let cal = Calendar.current
-        guard let start = bounds(now: now).start, let end = bounds(now: now).end else {
-            return nil
-        }
-        switch self {
-        case .thisWeek:
-            return (
-                cal.date(byAdding: .day, value: -7, to: start) ?? start,
-                cal.date(byAdding: .day, value: -7, to: end) ?? end
-            )
-        case .thisMonth:
-            return (
-                cal.date(byAdding: .month, value: -1, to: start) ?? start,
-                cal.date(byAdding: .month, value: -1, to: end) ?? end
-            )
-        case .thisYear:
-            return (
-                cal.date(byAdding: .year, value: -1, to: start) ?? start,
-                cal.date(byAdding: .year, value: -1, to: end) ?? end
-            )
+        case .week:
+            let start = cal.date(byAdding: .day, value: -6, to: nowStart)!
+            return (start, now)
+        case .month:
+            let start = cal.date(from: cal.dateComponents([.year, .month], from: now))!
+            return (start, now)
+        case .year:
+            let start = cal.date(from: cal.dateComponents([.year], from: now))!
+            return (start, now)
         case .lastWeek:
-            return (cal.date(byAdding: .day, value: -7, to: start) ?? start, start)
+            let thisWeekStart = cal.date(byAdding: .day, value: -6, to: nowStart)!
+            let start = cal.date(byAdding: .day, value: -7, to: thisWeekStart)!
+            return (start, thisWeekStart)
         case .lastMonth:
-            return (cal.date(byAdding: .month, value: -1, to: start) ?? start, start)
+            let thisMonthStart = cal.date(from: cal.dateComponents([.year, .month], from: now))!
+            let start = cal.date(byAdding: .month, value: -1, to: thisMonthStart)!
+            return (start, thisMonthStart)
         case .lastYear:
-            return (cal.date(byAdding: .year, value: -1, to: start) ?? start, start)
-        case .allTime:
-            return nil
+            let thisYearStart = cal.date(from: cal.dateComponents([.year], from: now))!
+            let start = cal.date(byAdding: .year, value: -1, to: thisYearStart)!
+            return (start, thisYearStart)
         }
     }
 
-    func subtitle(now: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M/d"
-        guard let start = bounds(now: now).start, let end = bounds(now: now).end else {
-            return "全部历史"
-        }
-        let isCurrentPeriod = (self == .thisWeek || self == .thisMonth || self == .thisYear)
-        let lastDate = isCurrentPeriod ? now : end.addingTimeInterval(-1.0)
-        let displayEnd = max(start, lastDate)
-        return "\(f.string(from: start)) – \(f.string(from: displayEnd))"
+    func contains(_ timestamp: Int, now: Date = Date()) -> Bool {
+        guard timestamp > 0 else { return false }
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        if self == .all { return date <= now }
+        let (start, end) = interval(now: now)
+        if let start = start, date < start { return false }
+        if let end = end, date >= end { return false }
+        return true
     }
-}
 
-private enum LBChartUnit: String, Codable {
-    case day
-    case month
-    case year
-
-    var unitName: String {
+    func chartUnit(now: Date = Date()) -> LBChartUnit {
         switch self {
-        case .day: return "日"
-        case .month: return "月"
-        case .year: return "年"
+        case .year, .lastYear: return .month
+        case .all: return .year
+        default: return .day
         }
     }
 
     var averageLabel: String {
-        switch self {
-        case .day: return "日均"
-        case .month: return "月均"
-        case .year: return "年均"
+        switch chartUnit() {
+        case .day: return "每天平均"
+        case .month: return "每月平均"
+        case .year: return "每年平均"
         }
     }
+
+    var chartUnitLabel: String {
+        switch chartUnit() {
+        case .day: return "天"
+        case .month: return "月"
+        case .year: return "年"
+        }
+    }
+}
+
+private enum LBChartUnit {
+    case day, month, year
 }
 
 private struct LBArtist: Codable, Identifiable, Hashable {
     let name: String
     let count: Int
+    var imageURL: String?
     var id: String { name }
+}
+
+private struct LBAlbum: Codable, Identifiable, Hashable {
+    let release: String
+    let artist: String
+    let count: Int
+    var coverURL: String?
+    var id: String { "\(release)|\(artist)" }
 }
 
 private struct LBTrack: Codable, Identifiable, Hashable {
     let track: String
     let artist: String
-    let release: String?
+    let release: String
     let count: Int
+    var coverURL: String?
     var id: String { "\(track)|\(artist)" }
 }
 
 private struct LBDay: Codable, Identifiable, Hashable {
-    let date: Date
-    let label: String
+    let day: String
     let count: Int
-    var id: String { "\(label)|\(date.timeIntervalSince1970)" }
+    var id: String { day }
 }
 
 private struct LBListen: Codable, Identifiable, Hashable {
-    let uid: String
-    let listenedAt: Date
-    let artist: String
+    let id: String
+    let listenedAt: Int
     let track: String
-    let release: String?
-    var id: String { uid }
+    let artist: String
+    let release: String
+    let duration: Double
+    var releaseMBID: String?
+    var artistMBID: String?
+    var releaseYear: Int?
+    var genres: [String]?
+}
+
+private struct LBWeekdayHour: Codable, Hashable {
+    let weekday: Int
+    let hour: Int
+    let count: Int
+}
+
+private struct LBDecadeCount: Codable, Identifiable, Hashable {
+    let decade: String
+    let count: Int
+    var id: String { decade }
+}
+
+private struct LBGenreCount: Codable, Identifiable, Hashable {
+    let genre: String
+    let count: Int
+    var id: String { genre }
+}
+
+private struct LBEvolutionSeries: Codable, Identifiable, Hashable {
+    let name: String
+    let values: [Int]
+    var id: String { name }
 }
 
 private struct LBStatsCache: Codable {
-    var username: String
-    var range: String
-    var rangeTitle: String
-    var rangeSubtitle: String
-    var fetchedAt: Date
-    var totalListens: Int
-    var allTimeTotal: Int
-    var previousTotal: Int?
-    var topArtists: [LBArtist]
-    var topRecordings: [LBTrack]
-    var dailyActivity: [LBDay]
-    var hourlyCounts: [Int]
-    var recentListens: [LBListen]
-    var chartUnit: String
-    var trendTitle: String
-    var trendSubtitle: String
-    var averageDivisor: Int
-    var isComplete: Bool
+    let username: String
+    let range: LBTimeRange
+    let generatedAt: Date
+    let totalListens: Int
+    let firstListenedAt: Int?
+    let lastListenedAt: Int?
+    let topArtists: [LBArtist]
+    let topRecordings: [LBTrack]
+    let dailyActivity: [LBDay]
+    let hourlyCounts: [Int]
+    let recentListens: [LBListen]
+    let topAlbums: [LBAlbum]
+    let weekdayHourCounts: [LBWeekdayHour]
+    let decadeCounts: [LBDecadeCount]
+    let genreCounts: [LBGenreCount]
+    let evolutionLabels: [String]
+    let evolutionSeries: [LBEvolutionSeries]
 
-    var effectiveChartUnit: LBChartUnit {
-        LBChartUnit(rawValue: chartUnit) ?? .day
+    enum CodingKeys: String, CodingKey {
+        case username, range, generatedAt, totalListens, firstListenedAt, lastListenedAt
+        case topArtists, topRecordings, dailyActivity, hourlyCounts, recentListens
+        case topAlbums, weekdayHourCounts, decadeCounts, genreCounts, evolutionLabels, evolutionSeries
     }
 
-    var sourceLabel: String {
-        isComplete ? "ListenBrainz 全量记录" : "ListenBrainz 部分记录"
+    init(username: String,
+         range: LBTimeRange,
+         generatedAt: Date,
+         totalListens: Int,
+         firstListenedAt: Int?,
+         lastListenedAt: Int?,
+         topArtists: [LBArtist],
+         topRecordings: [LBTrack],
+         dailyActivity: [LBDay],
+         hourlyCounts: [Int],
+         recentListens: [LBListen],
+         topAlbums: [LBAlbum] = [],
+         weekdayHourCounts: [LBWeekdayHour] = [],
+         decadeCounts: [LBDecadeCount] = [],
+         genreCounts: [LBGenreCount] = [],
+         evolutionLabels: [String] = [],
+         evolutionSeries: [LBEvolutionSeries] = []) {
+        self.username = username
+        self.range = range
+        self.generatedAt = generatedAt
+        self.totalListens = totalListens
+        self.firstListenedAt = firstListenedAt
+        self.lastListenedAt = lastListenedAt
+        self.topArtists = topArtists
+        self.topRecordings = topRecordings
+        self.dailyActivity = dailyActivity
+        self.hourlyCounts = hourlyCounts
+        self.recentListens = recentListens
+        self.topAlbums = topAlbums
+        self.weekdayHourCounts = weekdayHourCounts
+        self.decadeCounts = decadeCounts
+        self.genreCounts = genreCounts
+        self.evolutionLabels = evolutionLabels
+        self.evolutionSeries = evolutionSeries
     }
 
-    var compareTitle: String {
-        (LBTimeRange(rawValue: range) ?? .thisMonth).compareTitle
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        username = try c.decode(String.self, forKey: .username)
+        range = try c.decode(LBTimeRange.self, forKey: .range)
+        generatedAt = try c.decode(Date.self, forKey: .generatedAt)
+        totalListens = try c.decode(Int.self, forKey: .totalListens)
+        firstListenedAt = try c.decodeIfPresent(Int.self, forKey: .firstListenedAt)
+        lastListenedAt = try c.decodeIfPresent(Int.self, forKey: .lastListenedAt)
+        topArtists = try c.decodeIfPresent([LBArtist].self, forKey: .topArtists) ?? []
+        topRecordings = try c.decodeIfPresent([LBTrack].self, forKey: .topRecordings) ?? []
+        dailyActivity = try c.decodeIfPresent([LBDay].self, forKey: .dailyActivity) ?? []
+        hourlyCounts = try c.decodeIfPresent([Int].self, forKey: .hourlyCounts) ?? Array(repeating: 0, count: 24)
+        recentListens = try c.decodeIfPresent([LBListen].self, forKey: .recentListens) ?? []
+        topAlbums = try c.decodeIfPresent([LBAlbum].self, forKey: .topAlbums) ?? []
+        weekdayHourCounts = try c.decodeIfPresent([LBWeekdayHour].self, forKey: .weekdayHourCounts) ?? []
+        decadeCounts = try c.decodeIfPresent([LBDecadeCount].self, forKey: .decadeCounts) ?? []
+        genreCounts = try c.decodeIfPresent([LBGenreCount].self, forKey: .genreCounts) ?? []
+        evolutionLabels = try c.decodeIfPresent([String].self, forKey: .evolutionLabels) ?? []
+        evolutionSeries = try c.decodeIfPresent([LBEvolutionSeries].self, forKey: .evolutionSeries) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(username, forKey: .username)
+        try c.encode(range, forKey: .range)
+        try c.encode(generatedAt, forKey: .generatedAt)
+        try c.encode(totalListens, forKey: .totalListens)
+        try c.encodeIfPresent(firstListenedAt, forKey: .firstListenedAt)
+        try c.encodeIfPresent(lastListenedAt, forKey: .lastListenedAt)
+        try c.encode(topArtists, forKey: .topArtists)
+        try c.encode(topRecordings, forKey: .topRecordings)
+        try c.encode(dailyActivity, forKey: .dailyActivity)
+        try c.encode(hourlyCounts, forKey: .hourlyCounts)
+        try c.encode(recentListens, forKey: .recentListens)
+        try c.encode(topAlbums, forKey: .topAlbums)
+        try c.encode(weekdayHourCounts, forKey: .weekdayHourCounts)
+        try c.encode(decadeCounts, forKey: .decadeCounts)
+        try c.encode(genreCounts, forKey: .genreCounts)
+        try c.encode(evolutionLabels, forKey: .evolutionLabels)
+        try c.encode(evolutionSeries, forKey: .evolutionSeries)
     }
 }
 
 private enum LBStatsError: LocalizedError {
+    case missingToken
+    case missingUser
     case badResponse(Int)
-    case incompleteHistory
+    case empty
 
     var errorDescription: String? {
         switch self {
-        case .badResponse(let code):
-            if code == 429 {
-                return "ListenBrainz 请求过于频繁（HTTP 429），请稍后再试。"
-            }
-            if code == 0 {
-                return "无法生成 ListenBrainz 请求地址。"
-            }
-            return "ListenBrainz 返回异常（HTTP \(code)）。"
-        case .incompleteHistory:
-            return "未能获取完整的 ListenBrainz 收听记录。"
+        case .missingToken: return "尚未配置 ListenBrainz Token，请先到设置页登录。"
+        case .missingUser: return "尚未获取到 ListenBrainz 用户名，请先完成 Token 校验。"
+        case .badResponse(let code): return "ListenBrainz 接口返回 HTTP \(code)。"
+        case .empty: return "没有获取到任何 ListenBrainz 收听记录。"
         }
+    }
+}
+
+// MARK: - Coda local artwork cache reader
+
+private final class CodaLocalArtwork {
+    static let shared = CodaLocalArtwork()
+
+    private var trackCovers: [String: String] = [:]
+    private var albumCovers: [String: String] = [:]
+    private var artistCovers: [String: String] = [:]
+    private var imageDirs: [URL] = []
+    private var loaded = false
+
+    private init() {}
+
+    private func norm(_ s: String) -> String {
+        s.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "zh_CN"))
+            .replacingOccurrences(of: " ", with: "")
+            .lowercased()
+    }
+
+    private func loadIfNeeded() {
+        if loaded { return }
+        loaded = true
+        let fm = FileManager.default
+        let bundleID = Bundle.main.bundleIdentifier ?? "wow.caicai.coda"
+
+        if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let candidates = [caches.appendingPathComponent(bundleID).appendingPathComponent("images"),
+                              caches.appendingPathComponent("wow.caicai.coda").appendingPathComponent("images")]
+            for c in candidates where fm.fileExists(atPath: c.path) && !imageDirs.contains(c) {
+                imageDirs.append(c)
+            }
+            if let subdirs = try? fm.contentsOfDirectory(at: caches, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for d in subdirs {
+                    let img = d.appendingPathComponent("images")
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: img.path, isDirectory: &isDir), isDir.boolValue, !imageDirs.contains(img) {
+                        imageDirs.append(img)
+                    }
+                }
+            }
+        }
+
+        var supportDirs: [URL] = []
+        if let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            for name in [bundleID, "wow.caicai.coda"] {
+                let d = support.appendingPathComponent(name)
+                if !supportDirs.contains(d) { supportDirs.append(d) }
+            }
+            if let subdirs = try? fm.contentsOfDirectory(at: support, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for d in subdirs {
+                    let history = d.appendingPathComponent("playback-history.json")
+                    let log = d.appendingPathComponent("ListeningLog")
+                    if fm.fileExists(atPath: history.path) || fm.fileExists(atPath: log.path) {
+                        if !supportDirs.contains(d) { supportDirs.append(d) }
+                    }
+                }
+            }
+        }
+
+        for dir in supportDirs {
+            if let data = try? Data(contentsOf: dir.appendingPathComponent("playback-history.json")),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                for entry in arr {
+                    if let track = entry["track"] as? [String: Any] { ingest(track) }
+                }
+            }
+            let logDir = dir.appendingPathComponent("ListeningLog")
+            if let files = try? fm.contentsOfDirectory(at: logDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for file in files where file.pathExtension.lowercased() == "json" {
+                    if let data = try? Data(contentsOf: file),
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let tracks = obj["tracks"] as? [[String: Any]] {
+                        for track in tracks { ingest(track) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func ingest(_ track: [String: Any]) {
+        guard let album = track["album"] as? [String: Any] else { return }
+        let trackName = (track["name"] as? String) ?? ""
+        let albumName = (album["name"] as? String) ?? ""
+        let picUrl = (album["picUrl"] as? String) ?? (album["coverURL"] as? String) ?? ""
+        guard !picUrl.isEmpty else { return }
+        var artists: [String] = []
+        if let arr = track["artists"] as? [[String: Any]] {
+            artists = arr.compactMap { $0["name"] as? String }
+        }
+        let artistJoined = artists.joined(separator: "/")
+        if !trackName.isEmpty {
+            trackCovers[norm(trackName) + "|" + norm(artistJoined)] = picUrl
+            if trackCovers[norm(trackName)] == nil { trackCovers[norm(trackName)] = picUrl }
+        }
+        if !albumName.isEmpty {
+            albumCovers[norm(albumName) + "|" + norm(artistJoined)] = picUrl
+            if albumCovers[norm(albumName)] == nil { albumCovers[norm(albumName)] = picUrl }
+        }
+        for a in artists where !a.isEmpty {
+            if artistCovers[norm(a)] == nil { artistCovers[norm(a)] = picUrl }
+        }
+        if !artistJoined.isEmpty && artistCovers[norm(artistJoined)] == nil {
+            artistCovers[norm(artistJoined)] = picUrl
+        }
+    }
+
+    private func md5(_ s: String) -> String {
+        let digest = Insecure.MD5.hash(data: Data(s.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func localFile(for picUrl: String) -> URL? {
+        let fm = FileManager.default
+        if picUrl.hasPrefix("file://"), let u = URL(string: picUrl), fm.fileExists(atPath: u.path) {
+            return u
+        }
+        if picUrl.hasPrefix("/") && fm.fileExists(atPath: picUrl) {
+            return URL(fileURLWithPath: picUrl)
+        }
+        guard let rawURL = URL(string: picUrl), let scheme = rawURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return nil }
+        var candidates: [String] = [rawURL.absoluteString]
+        var base = URLComponents(url: rawURL, resolvingAgainstBaseURL: false)
+        if base?.scheme == "http" { base?.scheme = "https" }
+        if var b = base {
+            b.fragment = nil
+            b.queryItems = b.queryItems?.filter { $0.name != "param" }
+            if b.queryItems?.isEmpty == true { b.queryItems = nil }
+            if let bu = b.url { candidates.append(bu.absoluteString) }
+            for size in [240, 300, 384, 500, 600] {
+                var c = b
+                var items = c.percentEncodedQuery?.split(separator: "&").map(String.init).filter {
+                    $0.components(separatedBy: "=").first?.removingPercentEncoding != "param"
+                } ?? []
+                items.append("param=\(size)y\(size)")
+                c.percentEncodedQuery = items.joined(separator: "&")
+                if let u = c.url { candidates.append(u.absoluteString) }
+            }
+        }
+        for cand in candidates {
+            let h = md5(cand)
+            for dir in imageDirs {
+                let f = dir.appendingPathComponent(h)
+                if fm.fileExists(atPath: f.path) { return f }
+            }
+        }
+        return nil
+    }
+
+    func localCover(track: String, artist: String, album: String) -> String? {
+        loadIfNeeded()
+        let artistKey = norm(artist)
+        var pic: String?
+        if !album.isEmpty {
+            pic = albumCovers[norm(album) + "|" + artistKey] ?? albumCovers[norm(album)]
+        }
+        if pic == nil {
+            pic = trackCovers[norm(track) + "|" + artistKey] ?? trackCovers[norm(track)]
+        }
+        if let p = pic, let file = localFile(for: p) { return file.path }
+        return nil
+    }
+
+    func localCover(album: String, artist: String) -> String? {
+        loadIfNeeded()
+        let artistKey = norm(artist)
+        let pic = albumCovers[norm(album) + "|" + artistKey] ?? albumCovers[norm(album)]
+        if let p = pic, let file = localFile(for: p) { return file.path }
+        return nil
+    }
+
+    func localArtistCover(_ artist: String) -> String? {
+        loadIfNeeded()
+        if let p = artistCovers[norm(artist)], let file = localFile(for: p) { return file.path }
+        return nil
+    }
+}
+
+// MARK: - Artwork loader
+
+private enum LBArtworkKind {
+    case artist, album, track
+}
+
+private actor LBArtworkLoader {
+    static let shared = LBArtworkLoader()
+
+    private var memory: [String: UIImage] = [:]
+    private let session: URLSession
+    private let directory: URL
+
+    init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 12.0
+        cfg.timeoutIntervalForResource = 20.0
+        session = URLSession(configuration: cfg)
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        directory = caches.appendingPathComponent("CodaListenBrainz").appendingPathComponent("artwork")
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    private func hashKey(_ s: String) -> String {
+        let digest = Insecure.MD5.hash(data: Data(s.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func readImage(_ source: String?, fallbackQuery: String?, kind: LBArtworkKind) async -> UIImage? {
+        if let source = source, !source.isEmpty {
+            let key = "src:" + source
+            if let img = memory[key] { return img }
+            let disk = directory.appendingPathComponent(hashKey(source) + ".img")
+            if let data = try? Data(contentsOf: disk), let img = UIImage(data: data) {
+                memory[key] = img
+                return img
+            }
+            if source.hasPrefix("/") || source.hasPrefix("file://") {
+                let path = source.hasPrefix("file://") ? (URL(string: source)?.path ?? source) : source
+                if let img = UIImage(contentsOfFile: path) {
+                    memory[key] = img
+                    return img
+                }
+            } else if let url = URL(string: source), let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https" {
+                if let (data, resp) = try? await session.data(from: url),
+                   let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                   let img = UIImage(data: data) {
+                    try? data.write(to: disk, options: .atomic)
+                    memory[key] = img
+                    return img
+                }
+            }
+        }
+
+        guard let query = fallbackQuery, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let qkey = "q:\(kind):\(query)"
+        if let img = memory[qkey] { return img }
+        let qdisk = directory.appendingPathComponent(hashKey(qkey) + ".img")
+        if let data = try? Data(contentsOf: qdisk), let img = UIImage(data: data) {
+            memory[qkey] = img
+            return img
+        }
+        if let img = await searchArtwork(query: query, kind: kind) {
+            memory[qkey] = img
+            if let data = img.jpegData(compressionQuality: 0.9) {
+                try? data.write(to: qdisk, options: .atomic)
+            }
+            return img
+        }
+        return nil
+    }
+
+    func load(source: String?, fallbackQuery: String?, kind: LBArtworkKind) async -> UIImage? {
+        await readImage(source, fallbackQuery: fallbackQuery, kind: kind)
+    }
+
+    private func searchArtwork(query: String, kind: LBArtworkKind) async -> UIImage? {
+        var comps = URLComponents(string: "https://itunes.apple.com/search")
+        let entity = (kind == .track) ? "song" : "album"
+        comps?.queryItems = [
+            URLQueryItem(name: "term", value: query),
+            URLQueryItem(name: "entity", value: entity),
+            URLQueryItem(name: "limit", value: "4")
+        ]
+        guard let url = comps?.url else { return nil }
+        guard let (data, resp) = try? await session.data(from: url),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = obj["results"] as? [[String: Any]] else { return nil }
+        var art: String?
+        for r in results {
+            if let s = r["artworkUrl100"] as? String, !s.isEmpty {
+                art = s
+                break
+            }
+        }
+        guard var artURLString = art else { return nil }
+        if artURLString.contains("100x100bb") {
+            artURLString = artURLString.replacingOccurrences(of: "100x100bb", with: "400x400bb")
+        }
+        guard let artURL = URL(string: artURLString) else { return nil }
+        guard let (imgData, imgResp) = try? await session.data(from: artURL),
+              let imgHTTP = imgResp as? HTTPURLResponse, (200..<300).contains(imgHTTP.statusCode),
+              let img = UIImage(data: imgData) else { return nil }
+        return img
     }
 }
 
@@ -760,422 +1107,514 @@ private enum LBStatsError: LocalizedError {
 @MainActor
 private final class CodaLBStatsStore: ObservableObject {
     @Published var cache: LBStatsCache?
-    @Published var selectedRange: LBTimeRange
-    @Published var isRefreshing: Bool = false
+    @Published var isLoading = false
     @Published var errorMessage: String?
+    @Published var refreshedAt: Date?
+    @Published var range: LBTimeRange
 
     private static let rangeDefaultsKey = "CodaLBStatsRange"
 
     init() {
-        let saved = UserDefaults.standard.string(forKey: Self.rangeDefaultsKey) ?? ""
-        selectedRange = LBTimeRange(rawValue: saved) ?? .thisMonth
+        if let raw = UserDefaults.standard.string(forKey: Self.rangeDefaultsKey),
+           let r = LBTimeRange(rawValue: raw) {
+            range = r
+        } else {
+            range = .month
+        }
         loadCache()
     }
 
-    var username: String {
-        LBManager.userName.trimmingCharacters(in: .whitespacesAndNewlines)
+    private var cacheDirectory: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return base.appendingPathComponent("CodaListenBrainz")
+    }
+
+    private func cacheURL(for range: LBTimeRange) -> URL {
+        let rawName = LBManager.userName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safe = rawName.isEmpty ? "anonymous" : rawName.replacingOccurrences(of: "/", with: "_")
+        return cacheDirectory.appendingPathComponent("stats-v2-\(safe)-\(range.rawValue).json")
     }
 
     var hasToken: Bool {
         !LBManager.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var cacheDirectory: URL {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        return base.appendingPathComponent("CodaListenBrainz", isDirectory: true)
+    var hasUser: Bool {
+        !LBManager.userName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private func cacheURL(for user: String, range: LBTimeRange) -> URL {
-        let safe = user.replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: ":", with: "_")
-        return cacheDirectory.appendingPathComponent("stats-v2-\(safe)-\(range.rawValue).json")
+    var cacheMatchesCurrentUser: Bool {
+        guard let c = cache else { return false }
+        let name = LBManager.userName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty || c.username == name
+    }
+
+    func selectRange(_ newRange: LBTimeRange) {
+        range = newRange
+        UserDefaults.standard.set(newRange.rawValue, forKey: Self.rangeDefaultsKey)
+        loadCache()
     }
 
     func loadCache() {
-        let user = username
-        guard !user.isEmpty else {
-            cache = nil
-            return
-        }
-        let url = cacheURL(for: user, range: selectedRange)
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode(LBStatsCache.self, from: data),
-              decoded.username == user,
-              decoded.range == selectedRange.rawValue else {
-            cache = nil
-            return
-        }
-        cache = decoded
-    }
-
-    func selectRange(_ range: LBTimeRange) {
-        guard range != selectedRange else { return }
-        selectedRange = range
-        UserDefaults.standard.set(range.rawValue, forKey: Self.rangeDefaultsKey)
         errorMessage = nil
-        loadCache()
+        let url = cacheURL(for: range)
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(LBStatsCache.self, from: data) {
+            cache = decoded
+            refreshedAt = decoded.generatedAt
+        } else {
+            cache = nil
+            refreshedAt = nil
+        }
     }
 
     private func writeCache(_ value: LBStatsCache) {
         do {
             try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(value)
-            try data.write(to: cacheURL(for: value.username, range: LBTimeRange(rawValue: value.range) ?? .thisMonth), options: .atomic)
+            try data.write(to: cacheURL(for: value.range), options: .atomic)
         } catch {
-            // Cache write failures are non-fatal; the freshly fetched result is still shown.
+            errorMessage = "写入本地缓存失败：\(error.localizedDescription)"
         }
     }
 
     func refresh() async {
-        guard !isRefreshing else { return }
-        let user = username
+        if isLoading { return }
         guard hasToken else {
-            errorMessage = "请先在设置中配置并校验 ListenBrainz Token。"
+            errorMessage = LBStatsError.missingToken.localizedDescription
             return
         }
-        guard !user.isEmpty else {
-            errorMessage = "尚未获取到 ListenBrainz 用户名，请先校验 Token。"
+        guard hasUser else {
+            errorMessage = LBStatsError.missingUser.localizedDescription
             return
         }
-
-        isRefreshing = true
+        isLoading = true
         errorMessage = nil
-        defer { isRefreshing = false }
-
-        let headers = Self.requestHeaders(token: LBManager.token)
+        let user = LBManager.userName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = LBManager.token.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            async let countTask = Self.fetchListenCountOptional(user: user, headers: headers)
-            let fetched = try await Self.fetchAllListens(user: user, headers: headers)
-            let reportedCount = await countTask
+            let listens = try await Self.fetchAllListens(user: user, token: token)
             let now = Date()
-            let totalAll = max(reportedCount ?? 0, fetched.listens.count)
-
             var built: [LBTimeRange: LBStatsCache] = [:]
-            for range in LBTimeRange.allCases {
-                let value = Self.buildCache(
-                    range: range,
-                    username: user,
-                    allListens: fetched.listens,
-                    now: now,
-                    allTimeTotal: totalAll,
-                    isComplete: fetched.complete
-                )
-                built[range] = value
-                writeCache(value)
+            for r in LBTimeRange.allCases {
+                built[r] = Self.buildCache(username: user, range: r, listens: listens, now: now)
             }
-            cache = built[selectedRange]
+            for (_, value) in built {
+                self.writeCache(value)
+            }
+            self.cache = built[self.range]
+            self.refreshedAt = self.cache?.generatedAt
+            if listens.isEmpty {
+                self.errorMessage = "没有获取到 ListenBrainz 收听记录，请确认账号是否已有 scrobble。"
+            }
         } catch {
-            errorMessage = "更新失败：\(error.localizedDescription)"
+            self.errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
-    }
-
-    // MARK: Networking
-
-    private struct FetchResult {
-        let listens: [LBListen]
-        let complete: Bool
+        isLoading = false
     }
 
     private static func requestHeaders(token: String) -> [String: String] {
-        var headers: [String: String] = [
+        [
+            "Authorization": "Token \(token)",
             "Accept": "application/json",
-            "User-Agent": "CodaListenBrainzTweak/1.6.0"
+            "User-Agent": "CodaListenBrainzTweak/\(kLBVersion)"
         ]
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            headers["Authorization"] = "Token \(trimmed)"
-        }
-        return headers
     }
 
-    private static func encodedUser(_ user: String) -> String {
-        user.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? user
-    }
-
-    private static func request(_ url: URL, headers: [String: String]) async throws -> (Int, Data) {
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.timeoutInterval = 30.0
-        headers.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
-        let (data, response) = try await URLSession.shared.data(for: req)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        return (status, data)
-    }
-
-    private static func jsonDict(_ data: Data) -> [String: Any]? {
-        (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    }
-
-    private static func fetchListenCountOptional(user: String, headers: [String: String]) async -> Int? {
-        guard let url = URL(string: "https://api.listenbrainz.org/1/user/\(encodedUser(user))/listen-count") else {
-            return nil
-        }
-        guard let result = try? await request(url, headers: headers) else { return nil }
-        let (status, data) = result
-        guard status == 200, let root = jsonDict(data),
-              let payload = root["payload"] as? [String: Any],
-              let count = (payload["count"] as? NSNumber)?.intValue else {
-            return nil
-        }
-        return count
-    }
-
-    /// Fetches the complete ListenBrainz listen history page by page so every
-    /// time range is computed from all records instead of only the latest 100.
-    private static func fetchAllListens(user: String, headers: [String: String]) async throws -> FetchResult {
+    private static func fetchAllListens(user: String, token: String) async throws -> [LBListen] {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 20.0
+        cfg.timeoutIntervalForResource = 35.0
+        let session = URLSession(configuration: cfg)
+        let headers = requestHeaders(token: token)
+        let encodedUser = user.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? user
         var all: [LBListen] = []
         var seen = Set<String>()
-        var maxTs: Double?
-        let pageSize = 100
-        let maxPages = 100
-        var page = 0
-        var hitCap = true
+        var maxTs: Int?
+        let df = ISO8601DateFormatter()
+        df.formatOptions = [.withInternetDateTime]
 
-        while page < maxPages {
-            guard var comps = URLComponents(string: "https://api.listenbrainz.org/1/user/\(encodedUser(user))/listens") else {
-                throw LBStatsError.badResponse(0)
+        for page in 0..<30 {
+            var comps = URLComponents(string: "https://api.listenbrainz.org/1/user/\(encodedUser)/listens")
+            var items = [URLQueryItem(name: "count", value: "1000")]
+            if let maxTs = maxTs { items.append(URLQueryItem(name: "max_ts", value: String(maxTs))) }
+            comps?.queryItems = items
+            guard let url = comps?.url else { throw LBStatsError.badResponse(0) }
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.allHTTPHeaderFields = headers
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { throw LBStatsError.badResponse(0) }
+            guard (200..<300).contains(http.statusCode) else { throw LBStatsError.badResponse(http.statusCode) }
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw LBStatsError.badResponse(http.statusCode)
             }
-            var query = [URLQueryItem(name: "count", value: "\(pageSize)")]
-            if let maxTs = maxTs {
-                query.append(URLQueryItem(name: "max_ts", value: String(Int64(maxTs))))
-            }
-            comps.queryItems = query
-            guard let url = comps.url else { throw LBStatsError.badResponse(0) }
-
-            let (status, data) = try await request(url, headers: headers)
-            guard status == 200, let root = jsonDict(data),
-                  let payload = root["payload"] as? [String: Any],
-                  let raw = payload["listens"] as? [[String: Any]] else {
-                throw LBStatsError.badResponse(status)
-            }
-
-            var oldest: Double?
-            for item in raw {
-                guard let ts = (item["listened_at"] as? NSNumber)?.doubleValue, ts > 0 else { continue }
-                guard let meta = item["track_metadata"] as? [String: Any] else { continue }
-                let track = (meta["track_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let artist = (meta["artist_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if track.isEmpty && artist.isEmpty { continue }
-                let releaseRaw = (meta["release_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let release = (releaseRaw?.isEmpty == false) ? releaseRaw : nil
-                let insertedAt = (item["inserted_at"] as? NSNumber)?.doubleValue ?? 0
-                let msid = item["recording_msid"] as? String ?? ""
-                let key = "\(Int64(ts))|\(Int64(insertedAt))|\(msid)|\(track.lowercased())|\(artist.lowercased())"
-                if seen.insert(key).inserted {
-                    all.append(LBListen(
-                        uid: key,
-                        listenedAt: Date(timeIntervalSince1970: ts),
-                        artist: artist.isEmpty ? "未知歌手" : artist,
-                        track: track.isEmpty ? "未知歌曲" : track,
-                        release: release
-                    ))
+            let payload = root["payload"] as? [String: Any] ?? [:]
+            let rawListens = payload["listens"] as? [[String: Any]] ?? []
+            if rawListens.isEmpty { break }
+            var added = 0
+            var oldestTs: Int?
+            for raw in rawListens {
+                let listenedAt = Int(lbDouble(raw["listened_at"]))
+                if let oldestTs = oldestTs, listenedAt >= oldestTs {
+                    // keep going; API is newest first
+                } else {
+                    oldestTs = listenedAt
                 }
-                if oldest == nil || ts < oldest! {
-                    oldest = ts
+                guard listenedAt > 0 else { continue }
+                let meta = raw["track_metadata"] as? [String: Any] ?? [:]
+                let info = meta["additional_info"] as? [String: Any] ?? [:]
+                let trackName = (meta["track_name"] as? String) ?? ""
+                let artistName = (meta["artist_name"] as? String) ?? ""
+                guard !trackName.isEmpty || !artistName.isEmpty else { continue }
+                let release = (meta["release_name"] as? String) ?? ""
+                let releaseMBID = (meta["release_mbid"] as? String) ?? (info["release_mbid"] as? String)
+                let artistMBID: String? = {
+                    if let arr = meta["artist_mbids"] as? [Any], let first = arr.first {
+                        return (first as? String) ?? String(describing: first)
+                    }
+                    if let arr = info["artist_mbids"] as? [Any], let first = arr.first {
+                        return (first as? String) ?? String(describing: first)
+                    }
+                    return (meta["artist_mbid"] as? String) ?? (info["artist_mbid"] as? String)
+                }()
+                let releaseYear: Int? = {
+                    if let v = info["release_year"] { let n = Int(lbDouble(v)); if n > 0 { return n } }
+                    if let v = meta["release_year"] { let n = Int(lbDouble(v)); if n > 0 { return n } }
+                    return nil
+                }()
+                var genres: [String] = []
+                if let g = info["genres"] as? [Any] {
+                    for x in g { if let s = x as? String, !s.isEmpty { genres.append(s) } }
                 }
+                if genres.isEmpty, let g = meta["genres"] as? [Any] {
+                    for x in g { if let s = x as? String, !s.isEmpty { genres.append(s) } }
+                }
+                if genres.isEmpty, let tags = info["tags"] as? [Any] {
+                    for x in tags {
+                        if let s = x as? String, !s.isEmpty { genres.append(s) }
+                        else if let d = x as? [String: Any], let s = d["tag"] as? String, !s.isEmpty { genres.append(s) }
+                    }
+                }
+                let duration = lbDouble(info["duration"])
+                let id = "\(listenedAt)|\(trackName)|\(artistName)"
+                if seen.contains(id) { continue }
+                seen.insert(id)
+                all.append(LBListen(id: id, listenedAt: listenedAt, track: trackName,
+                                    artist: artistName, release: release, duration: duration,
+                                    releaseMBID: releaseMBID, artistMBID: artistMBID,
+                                    releaseYear: releaseYear, genres: genres.isEmpty ? nil : genres))
+                added += 1
             }
-
-            page += 1
-            if raw.count < pageSize {
-                hitCap = false
-                break
-            }
-            guard let oldestTs = oldest, oldestTs > 0 else {
-                hitCap = false
-                break
-            }
-            let nextMax = floor(oldestTs) + 1.0
-            if let previousMax = maxTs, nextMax >= previousMax {
-                hitCap = false
-                break
-            }
-            maxTs = nextMax
+            if rawListens.count < 1000 || added == 0 { break }
+            guard let oldest = oldestTs, oldest > 0 else { break }
+            if let prev = maxTs, oldest >= prev { break }
+            maxTs = oldest - 1
+            _ = page
         }
-
-        all.sort { $0.listenedAt > $1.listenedAt }
-        return FetchResult(listens: all, complete: !hitCap)
+        for l in all {
+            if let _ = df.date(from: "") { _ = l }
+        }
+        return all
     }
 
-    // MARK: Aggregation over complete data
+    // MARK: Build cache
 
-    private static func filterListens(_ listens: [LBListen], start: Date?, end: Date?) -> [LBListen] {
-        listens.filter { item in
-            if let start = start, item.listenedAt < start { return false }
-            if let end = end, item.listenedAt >= end { return false }
-            return true
-        }
-    }
-
-    private static func computeArtists(from listens: [LBListen]) -> [LBArtist] {
-        var counts: [String: Int] = [:]
-        for item in listens {
-            counts[item.artist, default: 0] += 1
-        }
-        return counts.map { LBArtist(name: $0.key, count: $0.value) }
-            .sorted { $0.count == $1.count ? $0.name < $1.name : $0.count > $1.count }
-    }
-
-    private static func computeTracks(from listens: [LBListen]) -> [LBTrack] {
-        struct Acc {
-            let track: String
-            let artist: String
-            let release: String?
-            var count: Int
-        }
-        var map: [String: Acc] = [:]
-        for item in listens {
-            let key = "\(item.track)|\(item.artist)"
-            if var acc = map[key] {
-                acc.count += 1
-                map[key] = acc
-            } else {
-                map[key] = Acc(track: item.track, artist: item.artist, release: item.release, count: 1)
-            }
-        }
-        return map.values.map {
-            LBTrack(track: $0.track, artist: $0.artist, release: $0.release, count: $0.count)
-        }.sorted { $0.count == $1.count ? $0.track < $1.track : $0.count > $1.count }
-    }
-
-    private static func buildCache(
-        range: LBTimeRange,
-        username: String,
-        allListens: [LBListen],
-        now: Date,
-        allTimeTotal: Int,
-        isComplete: Bool
-    ) -> LBStatsCache {
+    private static func buildCache(username: String, range: LBTimeRange, listens: [LBListen], now: Date) -> LBStatsCache {
+        let filtered = listens.filter { range.contains($0.listenedAt, now: now) }
         let cal = Calendar.current
-        let bounds = range.bounds(now: now)
-        let rangeListens = filterListens(allListens, start: bounds.start, end: bounds.end)
 
-        var hours = Array(repeating: 0, count: 24)
-        for item in rangeListens {
-            let hour = cal.component(.hour, from: item.listenedAt)
-            if hour >= 0 && hour < 24 {
-                hours[hour] += 1
+        var artistCounts: [String: Int] = [:]
+        var albumCounts: [String: Int] = [:]
+        var albumArtist: [String: String] = [:]
+        var albumMBID: [String: String] = [:]
+        var trackCounts: [String: Int] = [:]
+        var trackArtist: [String: String] = [:]
+        var trackRelease: [String: String] = [:]
+        var trackMBID: [String: String] = [:]
+        var hourly = Array(repeating: 0, count: 24)
+        var hourMap: [String: Int] = [:]
+        var decadeCounts: [Int: Int] = [:]
+        var genreCounts: [String: Int] = [:]
+        let localArt = CodaLocalArtwork.shared
+
+        for l in filtered {
+            if !l.artist.isEmpty { artistCounts[l.artist, default: 0] += 1 }
+            if !l.release.isEmpty {
+                let aKey = "\(l.release)|\(l.artist)"
+                albumCounts[aKey, default: 0] += 1
+                albumArtist[aKey] = l.artist
+                if albumMBID[aKey] == nil, let m = l.releaseMBID, !m.isEmpty { albumMBID[aKey] = m }
+            }
+            if !l.track.isEmpty {
+                let tKey = "\(l.track)|\(l.artist)"
+                trackCounts[tKey, default: 0] += 1
+                trackArtist[tKey] = l.artist
+                if trackRelease[tKey] == nil || (trackRelease[tKey]?.isEmpty ?? true) { trackRelease[tKey] = l.release }
+                if trackMBID[tKey] == nil, let m = l.releaseMBID, !m.isEmpty { trackMBID[tKey] = m }
+            }
+            let date = Date(timeIntervalSince1970: TimeInterval(l.listenedAt))
+            let hour = cal.component(.hour, from: date)
+            if hour >= 0 && hour < 24 { hourly[hour] += 1 }
+            let wd = cal.component(.weekday, from: date)
+            let mondayIndex = (wd + 5) % 7
+            let hKey = "\(mondayIndex)|\(hour)"
+            hourMap[hKey, default: 0] += 1
+            if let y = l.releaseYear, y >= 1900 {
+                let d = (y / 10) * 10
+                decadeCounts[d, default: 0] += 1
+            }
+            if let gs = l.genres {
+                for g in gs { if !g.isEmpty { genreCounts[g, default: 0] += 1 } }
             }
         }
 
-        let buckets = buildBuckets(range: range, rangeListens: rangeListens, allListens: allListens, now: now)
-        var previous: Int?
-        if let prevBounds = range.previousBounds(now: now) {
-            previous = filterListens(allListens, start: prevBounds.start, end: prevBounds.end).count
+        let topArtistNames = artistCounts.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }
+            .prefix(10).map { $0.key }
+        var topArtists: [LBArtist] = topArtistNames.map { name in
+            let count = artistCounts[name] ?? 0
+            return LBArtist(name: name, count: count, imageURL: localArt.localArtistCover(name))
         }
-        let recent = Array(rangeListens.sorted { $0.listenedAt > $1.listenedAt }.prefix(30))
 
-        return LBStatsCache(
-            username: username,
-            range: range.rawValue,
-            rangeTitle: range.title,
-            rangeSubtitle: range.subtitle(now: now),
-            fetchedAt: now,
-            totalListens: rangeListens.count,
-            allTimeTotal: allTimeTotal,
-            previousTotal: previous,
-            topArtists: Array(computeArtists(from: rangeListens).prefix(10)),
-            topRecordings: Array(computeTracks(from: rangeListens).prefix(10)),
-            dailyActivity: buckets.days,
-            hourlyCounts: hours,
-            recentListens: recent,
-            chartUnit: buckets.unit.rawValue,
-            trendTitle: buckets.title,
-            trendSubtitle: buckets.subtitle,
-            averageDivisor: buckets.averageDivisor,
-            isComplete: isComplete
+        var topAlbums: [LBAlbum] = albumCounts.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }
+            .prefix(10).map { key, count in
+                let parts = key.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                let release = parts.first ?? key
+                let artist = parts.count > 1 ? parts[1] : (albumArtist[key] ?? "")
+                var cover = localArt.localCover(album: release, artist: artist)
+                if cover == nil, let m = albumMBID[key] {
+                    cover = "https://coverartarchive.org/release/\(m)/front-250"
+                }
+                return LBAlbum(release: release, artist: artist, count: count, coverURL: cover)
+            }
+
+        var topTracks: [LBTrack] = trackCounts.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }
+            .prefix(10).map { key, count in
+                let parts = key.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                let track = parts.first ?? key
+                let artist = parts.count > 1 ? parts[1] : (trackArtist[key] ?? "")
+                let release = trackRelease[key] ?? ""
+                var cover = localArt.localCover(track: track, artist: artist, album: release)
+                if cover == nil, let m = trackMBID[key] {
+                    cover = "https://coverartarchive.org/release/\(m)/front-250"
+                }
+                return LBTrack(track: track, artist: artist, release: release, count: count, coverURL: cover)
+            }
+
+        // Chart buckets
+        let unit = range.chartUnit(now: now)
+        let (start, end) = range.interval(now: now)
+        var bucketDates: [Date] = []
+        if unit == .day {
+            let s = cal.startOfDay(for: start ?? now)
+            let e = cal.startOfDay(for: end ?? now)
+            var d = s
+            var guardCount = 0
+            while d <= e && guardCount < 800 {
+                bucketDates.append(d)
+                guard let next = cal.date(byAdding: .day, value: 1, to: d) else { break }
+                d = next
+                guardCount += 1
+            }
+        } else if unit == .month {
+            let s = cal.date(from: cal.dateComponents([.year, .month], from: start ?? now))!
+            var d = s
+            var guardCount = 0
+            while d < (end ?? now) && guardCount < 200 {
+                bucketDates.append(d)
+                guard let next = cal.date(byAdding: .month, value: 1, to: d) else { break }
+                d = next
+                guardCount += 1
+            }
+            if bucketDates.isEmpty { bucketDates = [s] }
+        } else {
+            let years = filtered.compactMap { l -> Int? in
+                let y = cal.component(.year, from: Date(timeIntervalSince1970: TimeInterval(l.listenedAt)))
+                return y > 0 ? y : nil
+            }
+            let thisYear = cal.component(.year, from: now)
+            let minYear = min(years.min() ?? thisYear, thisYear)
+            let maxYear = thisYear
+            var y = max(minYear, maxYear - 24)
+            while y <= maxYear {
+                if let d = cal.date(from: DateComponents(year: y, month: 1, day: 1)) { bucketDates.append(d) }
+                y += 1
+            }
+            if bucketDates.isEmpty, let d = cal.date(from: DateComponents(year: thisYear, month: 1, day: 1)) {
+                bucketDates.append(d)
+            }
+        }
+
+        let bucketDF = DateFormatter()
+        bucketDF.locale = Locale(identifier: "zh_CN")
+        switch unit {
+        case .day: bucketDF.dateFormat = "M/d"
+        case .month: bucketDF.dateFormat = "M月"
+        case .year: bucketDF.dateFormat = "yyyy"
+        }
+        let labels = bucketDates.map { bucketDF.string(from: $0) }
+        var bucketIndex: [String: Int] = [:]
+        for (i, d) in bucketDates.enumerated() {
+            let key: String
+            switch unit {
+            case .day: key = "d" + String(cal.component(.year, from: d)) + "-" + String(cal.component(.month, from: d)) + "-" + String(cal.component(.day, from: d))
+            case .month: key = "m" + String(cal.component(.year, from: d)) + "-" + String(cal.component(.month, from: d))
+            case .year: key = "y" + String(cal.component(.year, from: d))
+            }
+            bucketIndex[key] = i
+        }
+        func bucketKey(_ date: Date) -> String {
+            switch unit {
+            case .day: return "d" + String(cal.component(.year, from: date)) + "-" + String(cal.component(.month, from: date)) + "-" + String(cal.component(.day, from: date))
+            case .month: return "m" + String(cal.component(.year, from: date)) + "-" + String(cal.component(.month, from: date))
+            case .year: return "y" + String(cal.component(.year, from: date))
+            }
+        }
+        var bucketCounts = Array(repeating: 0, count: bucketDates.count)
+        for l in filtered {
+            let date = Date(timeIntervalSince1970: TimeInterval(l.listenedAt))
+            if let idx = bucketIndex[bucketKey(date)], idx < bucketCounts.count {
+                bucketCounts[idx] += 1
+            }
+        }
+        let daily = zip(labels, bucketCounts).map { LBDay(day: $0.0, count: $0.1) }
+
+        // Weekday/hour grid
+        var weekdayHour: [LBWeekdayHour] = []
+        for w in 0..<7 {
+            for h in 0..<24 {
+                let c = hourMap["\(w)|\(h)"] ?? 0
+                if c > 0 { weekdayHour.append(LBWeekdayHour(weekday: w, hour: h, count: c)) }
+            }
+        }
+
+        let decades = decadeCounts.sorted { $0.key < $1.key }.map { LBDecadeCount(decade: "\($0.key)s", count: $0.value) }
+        let genres = genreCounts.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }
+            .prefix(8).map { LBGenreCount(genre: $0.key, count: $0.value) }
+
+        // Artist evolution for top 5 artists
+        let evoArtists = Array(topArtistNames.prefix(5))
+        var evoValues: [String: [Int]] = [:]
+        for a in evoArtists { evoValues[a] = Array(repeating: 0, count: bucketDates.count) }
+        for l in filtered where evoValues[l.artist] != nil {
+            let date = Date(timeIntervalSince1970: TimeInterval(l.listenedAt))
+            if let idx = bucketIndex[bucketKey(date)], var arr = evoValues[l.artist], idx < arr.count {
+                arr[idx] += 1
+                evoValues[l.artist] = arr
+            }
+        }
+        let evoSeries = evoArtists.map { LBEvolutionSeries(name: $0, values: evoValues[$0] ?? []) }
+
+        let recent = filtered.sorted { $0.listenedAt > $1.listenedAt }.prefix(12)
+        let firstTs = filtered.map(\.listenedAt).min()
+        let lastTs = filtered.map(\.listenedAt).max()
+
+        return LBStatsCache(username: username, range: range, generatedAt: now,
+                            totalListens: filtered.count, firstListenedAt: firstTs, lastListenedAt: lastTs,
+                            topArtists: topArtists, topRecordings: topTracks, dailyActivity: daily,
+                            hourlyCounts: hourly, recentListens: Array(recent),
+                            topAlbums: topAlbums, weekdayHourCounts: weekdayHour,
+                            decadeCounts: decades, genreCounts: genres,
+                            evolutionLabels: labels, evolutionSeries: evoSeries)
+    }
+}
+
+// MARK: - Stats theme & shared components
+
+private enum LBV2Theme {
+    static let page = lbDynamicColor(light: 0xF3F4F7, dark: 0x0D0F13)
+    static let card = lbDynamicColor(light: 0xFFFFFF, dark: 0x17191E)
+    static let cardSoft = lbDynamicColor(light: 0xF7F8FA, dark: 0x1E2127)
+    static let border = lbDynamicColor(light: 0xE3E5EA, dark: 0x2B2E36)
+    static let primary = lbDynamicColor(light: 0x16181D, dark: 0xF2F3F5)
+    static let secondary = lbDynamicColor(light: 0x6D717B, dark: 0x9A9FA9)
+    static let grid = lbDynamicColor(light: 0xE6E8ED, dark: 0x2A2D34)
+    static let accent = Color(red: 0.48, green: 0.36, blue: 0.90)
+    static let orange = Color(red: 0.96, green: 0.51, blue: 0.25)
+    static let yellow = Color(red: 0.98, green: 0.76, blue: 0.30)
+    static let teal = Color(red: 0.15, green: 0.68, blue: 0.62)
+    static let pink = Color(red: 0.92, green: 0.34, blue: 0.58)
+    static let palette: [Color] = [orange, accent, teal, pink, yellow, Color(red: 0.35, green: 0.55, blue: 0.95), Color(red: 0.65, green: 0.45, blue: 0.85)]
+}
+
+private func lbShortNumber(_ value: Int) -> String {
+    if value >= 10000 { return String(format: "%.1fw", Double(value) / 10000.0) }
+    return "\(value)"
+}
+
+private struct LBCardBox<Content: View>: View {
+    let title: String
+    let subtitle: String?
+    let content: Content
+
+    init(title: String, subtitle: String? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.subtitle = subtitle
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(spacing: 3) {
+                Text(title)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(LBV2Theme.primary)
+                    .frame(maxWidth: .infinity)
+                if let subtitle = subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 10))
+                        .foregroundColor(LBV2Theme.secondary)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            content
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(LBV2Theme.card)
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(LBV2Theme.border, lineWidth: 0.7))
         )
     }
+}
 
-    private static func buildBuckets(
-        range: LBTimeRange,
-        rangeListens: [LBListen],
-        allListens: [LBListen],
-        now: Date
-    ) -> (days: [LBDay], unit: LBChartUnit, title: String, subtitle: String, averageDivisor: Int) {
-        let cal = Calendar.current
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M/d"
+private struct LBArtworkView: View {
+    let source: String?
+    let query: String?
+    let kind: LBArtworkKind
+    var corner: CGFloat = 8
+    @State private var image: UIImage?
+    @State private var failed = false
 
-        func dayBucket(start: Date, label: String) -> LBDay {
-            let dayStart = cal.startOfDay(for: start)
-            let end = cal.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86400)
-            let count = rangeListens.filter { $0.listenedAt >= dayStart && $0.listenedAt < end }.count
-            return LBDay(date: dayStart, label: label, count: count)
+    var body: some View {
+        ZStack {
+            LBV2Theme.cardSoft
+            if let image = image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: kind == .artist ? "music.mic" : "music.note")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(LBV2Theme.secondary.opacity(0.7))
+            }
         }
-
-        func monthBucket(start: Date, label: String) -> LBDay {
-            let monthStart = cal.date(from: cal.dateComponents([.year, .month], from: start)) ?? start
-            let end = cal.date(byAdding: .month, value: 1, to: monthStart) ?? monthStart.addingTimeInterval(86400 * 30)
-            let count = rangeListens.filter { $0.listenedAt >= monthStart && $0.listenedAt < end }.count
-            return LBDay(date: monthStart, label: label, count: count)
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+        .task(id: "\(source ?? "")|\(query ?? "")|\(corner)") {
+            failed = false
+            image = await LBArtworkLoader.shared.load(source: source, fallbackQuery: query, kind: kind)
         }
+    }
+}
 
-        func yearBucket(start: Date, label: String) -> LBDay {
-            let yearStart = cal.date(from: DateComponents(year: cal.component(.year, from: start), month: 1, day: 1)) ?? start
-            let end = cal.date(byAdding: .year, value: 1, to: yearStart) ?? yearStart.addingTimeInterval(86400 * 365)
-            let count = allListens.filter { $0.listenedAt >= yearStart && $0.listenedAt < end }.count
-            return LBDay(date: yearStart, label: label, count: count)
-        }
-
-        switch range {
-        case .thisWeek, .lastWeek:
-            let start = range.bounds(now: now).start ?? cal.startOfDay(for: now)
-            var days: [LBDay] = []
-            for offset in 0..<7 {
-                let date = cal.date(byAdding: .day, value: offset, to: start) ?? start
-                days.append(dayBucket(start: date, label: f.string(from: date)))
-            }
-            let title = range == .thisWeek ? "本周收听趋势" : "上周收听趋势"
-            let subtitle = "\(range.subtitle(now: now)) · 每日收听次数"
-            var divisor = 7
-            if range == .thisWeek {
-                let elapsed = (cal.dateComponents([.day], from: cal.startOfDay(for: start), to: cal.startOfDay(for: now)).day ?? 0) + 1
-                divisor = max(1, min(7, elapsed))
-            }
-            return (days, .day, title, subtitle, divisor)
-
-        case .thisMonth, .lastMonth:
-            let start = range.bounds(now: now).start ?? cal.startOfDay(for: now)
-            let dayCount = cal.range(of: .day, in: .month, for: start)?.count ?? 30
-            var days: [LBDay] = []
-            for offset in 0..<dayCount {
-                let date = cal.date(byAdding: .day, value: offset, to: start) ?? start
-                days.append(dayBucket(start: date, label: f.string(from: date)))
-            }
-            let year = cal.component(.year, from: start)
-            let month = cal.component(.month, from: start)
-            let title = "\(year) 年 \(month) 月收听趋势"
-            let subtitle = "\(range.subtitle(now: now)) · 每日收听次数"
-            let divisor = range == .thisMonth ? max(1, cal.component(.day, from: now)) : dayCount
-            return (days, .day, title, subtitle, divisor)
-
-        case .thisYear, .lastYear:
-            let start = range.bounds(now: now).start ?? cal.startOfDay(for: now)
-            var months: [LBDay] = []
-            for offset in 0..<12 {
-                let date = cal.date(byAdding: .month, value: offset, to: start) ?? start
-                months.append(monthBucket(start: date, label: "\(offset + 1)月"))
-            }
-            let year = cal.component(.year, from: start)
-            let divisor = range == .thisYear ? max(1, cal.component(.month, from: now)) : 12
-            return (months, .month, "\(year) 年收听趋势", "\(range.subtitle(now: now)) · 每月收听次数", divisor)
-
-        case .allTime:
-            let currentYear = cal.component(.year, from: now)
-            let years = allListens.map { cal.component(.year, from: $0.listenedAt) }
-            let minYear = min(years.min() ?? currentYear, currentYear)
-            let maxYear = max(years.max() ?? currentYear, currentYear)
-            var buckets: [LBDay] = []
-            for year in minYear...maxYear {
-                let start = cal.date(from: DateComponents(year: year, month: 1, day: 1))
-                    ?? cal.startOfDay(for: now)
-                buckets.append(yearBucket(start: start, label: "\(year)"))
-            }
-            let subtitle = "全部历史 · 每年收听次数"
-            return (buckets, .year, "全部时间收听趋势", subtitle, max(1, buckets.count))
-        }
+private struct LBGenreBadge: View {
+    let index: Int
+    var size: CGFloat = 8
+    var body: some View {
+        Circle()
+            .fill(LBV2Theme.palette[index % LBV2Theme.palette.count])
+            .frame(width: size, height: size)
     }
 }
 
@@ -1186,50 +1625,31 @@ private struct CodaLBStatsView: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [lbRGB(0xEDF4FF), lbRGB(0xF8FAFF), lbRGB(0xF6F8FC)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea()
-
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 14) {
-                    pageHeader
-                    rangeSelector
-
-                    if let error = store.errorMessage {
-                        errorBanner(error)
+            LBV2Theme.page.ignoresSafeArea()
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    header
+                    rangePicker
+                    if let err = store.errorMessage, !err.isEmpty {
+                        errorBanner(err)
                     }
-
                     if let cache = store.cache {
-                        cacheHeader(cache)
-                        if !cache.isComplete {
-                            warningBanner("收听记录超过 10000 条，当前仅统计了已获取的 \(cache.allTimeTotal) 条，未完整覆盖全部历史。")
+                        if !store.cacheMatchesCurrentUser {
+                            banner("缓存账号与当前 ListenBrainz 账号不同，可点击右上角刷新。")
                         }
                         if cache.totalListens == 0 {
-                            noDataCard(cache)
+                            emptyCard(cache)
                         } else {
-                            TimeInsightCard(cache: cache)
-                            ListenerTagCard(cache: cache)
-                            TrendCard(cache: cache)
-                            artistRankingCard(cache)
-                            trackRankingCard(cache)
-                            recentListensCard(cache)
+                            cacheContent(cache)
                         }
                     } else {
-                        emptyCard
+                        emptyState
                     }
-
-                    Text("数据来自 ListenBrainz 全量收听记录 · 默认展示本地缓存，点击右上角更新")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .multilineTextAlignment(.center)
-                        .padding(.top, 6)
-                        .padding(.bottom, 20)
+                    footer
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 12)
                 .padding(.top, 8)
+                .padding(.bottom, 28)
             }
         }
         .navigationTitle("收听洞察")
@@ -1239,1108 +1659,835 @@ private struct CodaLBStatsView: View {
                 Button {
                     Task { await store.refresh() }
                 } label: {
-                    if store.isRefreshing {
-                        ProgressView().scaleEffect(0.8)
+                    if store.isLoading {
+                        ProgressView()
                     } else {
                         Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .semibold))
                     }
                 }
-                .disabled(store.isRefreshing)
-                .accessibilityLabel("更新收听数据")
+                .disabled(store.isLoading)
+                .accessibilityLabel("刷新 ListenBrainz 收听数据")
             }
+        }
+        .task {
+            store.loadCache()
         }
     }
 
-    private var pageHeader: some View {
-        VStack(spacing: 3) {
-            Text("我的 ListenBrainz 收听数据")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.secondary)
-            if let cache = store.cache {
-                Text("\(cache.rangeTitle) · 缓存更新于 \(lbShortDate(cache.fetchedAt))")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+    private var header: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle().fill(LBV2Theme.accent.opacity(0.16))
+                Image(systemName: "waveform.path")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(LBV2Theme.accent)
+            }
+            .frame(width: 38, height: 38)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(store.cache?.username.isEmpty == false ? store.cache!.username : (LBManager.userName.isEmpty ? "ListenBrainz" : LBManager.userName))
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(LBV2Theme.primary)
+                Text("ListenBrainz 全量收听数据 · 默认展示本地缓存")
+                    .font(.system(size: 10))
+                    .foregroundColor(LBV2Theme.secondary)
+            }
+            Spacer()
+            if let at = store.refreshedAt {
+                Text(lbCacheTime(at))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(LBV2Theme.secondary)
             }
         }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 4)
+        .padding(.horizontal, 4)
     }
 
-    private var rangeSelector: some View {
+    private func lbCacheTime(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M/d HH:mm"
+        return "更新 " + f.string(from: date)
+    }
+
+    private var rangePicker: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(LBTimeRange.allCases) { range in
-                    let selected = range == store.selectedRange
+                ForEach(LBTimeRange.allCases) { r in
                     Button {
-                        store.selectRange(range)
+                        store.selectRange(r)
                     } label: {
-                        Text(range.title)
-                            .font(.footnote.weight(selected ? .semibold : .regular))
-                            .foregroundStyle(selected ? Color.white : lbRGB(0x2B3140))
-                            .padding(.horizontal, 14)
+                        Text(r.title)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(store.range == r ? .white : LBV2Theme.primary)
+                            .padding(.horizontal, 13)
                             .padding(.vertical, 8)
                             .background(
-                                Capsule().fill(selected ? lbRGB(0x4B3FA8) : LBTheme.card.opacity(0.88))
-                            )
-                            .overlay(
-                                Capsule().stroke(
-                                    selected ? Color.clear : lbRGB(0xD5DAE5),
-                                    lineWidth: 1.0
-                                )
+                                Capsule()
+                                    .fill(store.range == r ? LBV2Theme.accent : LBV2Theme.card)
+                                    .overlay(Capsule().stroke(store.range == r ? Color.clear : LBV2Theme.border, lineWidth: 0.8))
                             )
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 2)
             .padding(.vertical, 2)
         }
-    }
-
-    private func cacheHeader(_ cache: LBStatsCache) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "internaldrive")
-                .font(.caption)
-            Text("本地缓存")
-                .font(.caption.weight(.semibold))
-            Text("·")
-                .foregroundStyle(.tertiary)
-            Text("\(cache.rangeTitle) · 全量 \(lbFormatCount(cache.allTimeTotal)) 条")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Spacer()
-            if store.isRefreshing {
-                ProgressView().scaleEffect(0.65)
-                Text("更新中…")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .foregroundStyle(lbRGB(0x3F78D8))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(LBTheme.card.opacity(0.85))
-        )
     }
 
     private func errorBanner(_ message: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .font(.system(size: 12))
+                .foregroundColor(.orange)
             Text(message)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11))
+                .foregroundColor(LBV2Theme.primary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(lbRGB(0xFFF7E8))
-        )
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.12)))
     }
 
-    private func warningBanner(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.circle.fill")
-                .foregroundStyle(lbRGB(0xB26B00))
-            Text(message)
-                .font(.caption)
-                .foregroundStyle(lbRGB(0x7A5200))
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(lbRGB(0xFFF3D9))
-        )
+    private func banner(_ message: String) -> some View {
+        Text(message)
+            .font(.system(size: 11))
+            .foregroundColor(LBV2Theme.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 12).fill(LBV2Theme.card))
     }
 
-    private var emptyCard: some View {
-        VStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(lbRGB(0xEEF3FF))
-                    .frame(width: 64, height: 64)
-                Image(systemName: "chart.bar.xaxis")
-                    .font(.system(size: 26, weight: .semibold))
-                    .foregroundStyle(lbRGB(0x3F78D8))
-            }
-            Text("暂无「\(store.selectedRange.title)」缓存数据")
-                .font(.headline)
-            Text(store.hasToken
-                 ? "点击右上角更新按钮，拉取 ListenBrainz 全量收听记录并生成全部时间范围的统计。"
-                 : "请先返回设置校验 ListenBrainz Token，再点击更新获取数据。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "chart.bar.xaxis")
+                .font(.system(size: 30, weight: .light))
+                .foregroundColor(LBV2Theme.secondary)
+            Text(store.hasToken ? "还没有「\(store.range.title)」的缓存数据" : "请先在设置页配置 ListenBrainz Token")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(LBV2Theme.primary)
+            Text("点击右上角更新按钮，会从 ListenBrainz 拉取该时间范围的全部收听记录；之后再次进入会直接展示本地缓存。")
+                .font(.system(size: 12))
+                .foregroundColor(LBV2Theme.secondary)
                 .multilineTextAlignment(.center)
+                .padding(.horizontal, 10)
             Button {
                 Task { await store.refresh() }
             } label: {
                 HStack(spacing: 6) {
-                    if store.isRefreshing {
-                        ProgressView().scaleEffect(0.75)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    Text(store.isRefreshing ? "正在更新…" : "更新数据")
+                    if store.isLoading { ProgressView().tint(.white) }
+                    Text(store.isLoading ? "正在更新…" : "更新 \(store.range.title) 数据")
+                        .font(.system(size: 13, weight: .semibold))
                 }
-                .font(.subheadline.weight(.semibold))
+                .foregroundColor(.white)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-                .background(Capsule().fill(LBTheme.accentFill))
-                .foregroundStyle(.white)
+                .background(Capsule().fill(LBV2Theme.accent))
             }
-            .buttonStyle(.plain)
-            .disabled(store.isRefreshing)
+            .disabled(store.isLoading)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 34)
-        .padding(.horizontal, 18)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(LBTheme.card)
-        )
+        .padding(.horizontal, 16)
+        .background(RoundedRectangle(cornerRadius: 16).fill(LBV2Theme.card))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(LBV2Theme.border, lineWidth: 0.7))
     }
 
-    private func noDataCard(_ cache: LBStatsCache) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "music.note.list")
-                .font(.system(size: 28))
-                .foregroundStyle(lbRGB(0x3F78D8))
-            Text("「\(cache.rangeTitle)」暂无收听记录")
-                .font(.headline)
-            Text("所选时间范围内没有 ListenBrainz 收听记录，当前缓存为 0 次。可以切换到其他时间范围，或点击右上角更新。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+    private func emptyCard(_ cache: LBStatsCache) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: "clock.badge.questionmark")
+                .font(.system(size: 24, weight: .regular))
+                .foregroundColor(LBV2Theme.secondary)
+            Text("「\(cache.range.title)」范围内没有收听记录")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(LBV2Theme.primary)
+            Text("可以切换到其他时间范围，或点击右上角更新最新 ListenBrainz 数据。")
+                .font(.system(size: 12))
+                .foregroundColor(LBV2Theme.secondary)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 30)
-        .padding(.horizontal, 18)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(LBTheme.card)
-        )
+        .padding(.horizontal, 16)
+        .background(RoundedRectangle(cornerRadius: 16).fill(LBV2Theme.card))
     }
 
-    private func artistRankingCard(_ cache: LBStatsCache) -> some View {
-        LBRankingCard(
-            title: "最常听的歌手",
-            subtitle: "\(cache.rangeTitle) · \(cache.totalListens) 次",
-            rows: cache.topArtists.prefix(5).enumerated().map { idx, artist in
-                LBRankRow(rank: idx + 1, title: artist.name, subtitle: nil, count: artist.count)
-            }
-        )
+    private func cacheContent(_ cache: LBStatsCache) -> some View {
+        VStack(spacing: 12) {
+            LBListeningActivityCard(cache: cache)
+            LBAlbumCollageCard(cache: cache)
+            LBTopArtistsCard(cache: cache)
+            LBTopAlbumsCard(cache: cache)
+            LBTopTracksCard(cache: cache)
+            LBDailyHeatmapCard(cache: cache)
+            LBArtistActivityCard(cache: cache)
+            LBDecadeCard(cache: cache)
+            LBArtistEvolutionCard(cache: cache)
+            LBGenreActivityCard(cache: cache)
+            LBRecentListensCard(cache: cache)
+        }
     }
 
-    private func trackRankingCard(_ cache: LBStatsCache) -> some View {
-        LBRankingCard(
-            title: "最常听的歌曲",
-            subtitle: "\(cache.rangeTitle) · \(cache.totalListens) 次",
-            rows: cache.topRecordings.prefix(5).enumerated().map { idx, track in
-                LBRankRow(rank: idx + 1, title: track.track, subtitle: track.artist, count: track.count)
-            }
-        )
-    }
-
-    private func recentListensCard(_ cache: LBStatsCache) -> some View {
-        RecentListensCard(listens: Array(cache.recentListens.prefix(8)), rangeTitle: cache.rangeTitle)
+    private var footer: some View {
+        Text("数据来自 ListenBrainz 全量收听记录 · 默认读取本地缓存，点击右上角更新才会联网刷新")
+            .font(.system(size: 10))
+            .foregroundColor(LBV2Theme.secondary)
+            .multilineTextAlignment(.center)
+            .padding(.top, 8)
+            .padding(.horizontal, 10)
     }
 }
 
-// MARK: - Time insight card (reference image 1)
+// MARK: - Listening activity
 
-private struct LBTimeSlot: Identifiable {
-    let id: Int
-    let name: String
-    let rangeText: String
-    let icon: String
-    let color: Color
-    let count: Int
-    let share: Double
-
-    var percent: Int { Int((share * 100.0).rounded()) }
-
-    static func make(hourCounts: [Int]) -> [LBTimeSlot] {
-        var counts = [0, 0, 0, 0]
-        for hour in 0..<24 {
-            let value = hour < hourCounts.count ? hourCounts[hour] : 0
-            let idx: Int
-            if hour < 6 { idx = 3 }
-            else if hour < 12 { idx = 0 }
-            else if hour < 18 { idx = 1 }
-            else { idx = 2 }
-            counts[idx] += value
-        }
-        let total = counts.reduce(0, +)
-        let defs: [(String, String, String, Int)] = [
-            ("早晨", "06–12 点", "sunrise.fill", 0x4C7DF0),
-            ("下午", "12–18 点", "sun.max.fill", 0x39B56A),
-            ("晚间", "18–24 点", "moon.stars.fill", 0x7C4DFF),
-            ("深夜", "00–06 点", "moon.fill", 0xE8546B)
-        ]
-        return (0..<4).map { i in
-            LBTimeSlot(
-                id: i,
-                name: defs[i].0,
-                rangeText: defs[i].1,
-                icon: defs[i].2,
-                color: lbRGB(defs[i].3),
-                count: counts[i],
-                share: total > 0 ? Double(counts[i]) / Double(total) : 0
-            )
-        }
-    }
-}
-
-private struct TimeInsightCard: View {
+private struct LBListeningActivityCard: View {
     let cache: LBStatsCache
-    @State private var selectedID: Int = 0
-    @State private var didChooseInitial: Bool = false
-
-    private var slots: [LBTimeSlot] { LBTimeSlot.make(hourCounts: cache.hourlyCounts) }
-    private var selectedSlot: LBTimeSlot {
-        slots.first(where: { $0.id == selectedID }) ?? slots[0]
-    }
-    private var topSlot: LBTimeSlot {
-        slots.max(by: { $0.count < $1.count }) ?? slots[0]
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            header
-            donut
-            legend
-            detailCard
-            tipBanner
-        }
-        .padding(18)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(LBTheme.card)
-                .shadow(color: LBTheme.cardShadow, radius: 18, x: 0, y: 8)
-        )
-        .onAppear {
-            if !didChooseInitial {
-                selectedID = topSlot.id
-                didChooseInitial = true
-            }
-        }
-        .onChange(of: cache.fetchedAt) { _ in
-            selectedID = topSlot.id
-        }
-        .onChange(of: cache.range) { _ in
-            selectedID = topSlot.id
-        }
-    }
-
-    private var header: some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("你习惯在什么时候听歌")
-                    .font(.title3.weight(.heavy))
-                    .foregroundStyle(lbRGB(0x151A24))
-                Text("\(cache.rangeTitle) · 共 \(cache.totalListens) 次全量收听记录 · 按本地时段归类")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 6)
-            Text(cache.rangeTitle)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(lbRGB(0x2D8B57))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(lbRGB(0xE8F5EC)))
-        }
-    }
-
-    private var donut: some View {
-        ZStack {
-            Circle()
-                .stroke(lbRGB(0xEDF0F6), lineWidth: 22)
-                .frame(width: 176, height: 176)
-
-            if cache.totalListens > 0 {
-                let gap = 0.006
-                ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
-                    let start = slots.prefix(index).reduce(0.0) { $0 + $1.share }
-                    let end = start + slot.share
-                    if slot.share > 0 {
-                        let from = min(1.0, start + gap)
-                        let to = max(from, min(1.0, end - gap))
-                        Circle()
-                            .trim(from: CGFloat(from), to: CGFloat(to))
-                            .stroke(slot.color, style: StrokeStyle(lineWidth: 22, lineCap: .butt))
-                            .frame(width: 176, height: 176)
-                            .rotationEffect(.degrees(-90))
-                    }
-                }
-            }
-
-            VStack(spacing: 3) {
-                if cache.totalListens > 0 {
-                    Text("\(selectedSlot.percent)%")
-                        .font(.system(size: 38, weight: .heavy, design: .rounded))
-                        .foregroundStyle(lbRGB(0x151A24))
-                        .monospacedDigit()
-                    Text(selectedSlot.name)
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(lbRGB(0x151A24))
-                    Text("\(selectedSlot.count) 次收听")
-                        .font(.caption)
-                        .foregroundStyle(selectedSlot.color)
-                } else {
-                    Text("—")
-                        .font(.system(size: 38, weight: .heavy, design: .rounded))
-                        .foregroundStyle(lbRGB(0x151A24))
-                    Text("暂无记录")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 2)
-    }
-
-    private var legend: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-            ForEach(slots) { slot in
-                Button {
-                    selectedID = slot.id
-                } label: {
-                    let selected = slot.id == selectedSlot.id
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(slot.color)
-                                .frame(width: 9, height: 9)
-                            Text(slot.name)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(lbRGB(0x1C2430))
-                            Spacer(minLength: 2)
-                            Text("\(slot.percent)%")
-                                .font(.headline.weight(.heavy))
-                                .foregroundStyle(selected ? slot.color : lbRGB(0x1C2430))
-                                .monospacedDigit()
-                        }
-                        HStack {
-                            Text("\(slot.count) 次")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                            Spacer()
-                            Text(slot.rangeText)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    .padding(12)
-                    .background(
-                        RoundedRectangle(cornerRadius: 15, style: .continuous)
-                            .fill(selected ? slot.color.opacity(0.08) : lbRGB(0xF1F3F8))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 15, style: .continuous)
-                            .stroke(selected ? slot.color.opacity(0.45) : Color.clear, lineWidth: 1.3)
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    private var detailCard: some View {
-        let slot = selectedSlot
-        let topArtist = cache.topArtists.first?.name ?? "暂无数据"
-        return VStack(alignment: .leading, spacing: 13) {
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(slot.color.opacity(0.12))
-                        .frame(width: 38, height: 38)
-                    Image(systemName: slot.icon)
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(slot.color)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(slot.name)听歌 · 收听画像")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(lbRGB(0x1C2430))
-                    Text("主力歌手 \(topArtist)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-
-            HStack(spacing: 8) {
-                metricBox(label: "收听次数", value: "\(slot.count)", unit: "次")
-                metricBox(label: "时段占比", value: "\(slot.percent)", unit: "%")
-                metricBox(label: "全部累计", value: lbFormatCount(cache.allTimeTotal), unit: "次")
-            }
-
-            Text(insightText(slot: slot, topArtist: topArtist))
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Divider()
-                .overlay(lbRGB(0xE7EAF0))
-
-            Text("依据「\(cache.rangeTitle)」内全部 \(cache.totalListens) 次 ListenBrainz 收听记录按本地时间统计。")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-        }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(lbRGB(0xF2F4F8))
-        )
-    }
-
-    private func metricBox(label: String, value: String, unit: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(value)
-                    .font(.system(size: 17, weight: .heavy, design: .rounded))
-                    .foregroundStyle(lbRGB(0x1C2430))
-                    .minimumScaleFactor(0.7)
-                    .lineLimit(1)
-                Text(unit)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(LBTheme.raised)
-        )
-    }
-
-    private func insightText(slot: LBTimeSlot, topArtist: String) -> String {
-        let name = slot.name
-        let artist = topArtist == "暂无数据" ? "你常听的歌手" : topArtist
-        switch slot.id {
-        case 0:
-            return "你常在早晨打开音乐，\(name)时段的 \(slot.count) 次收听里有不少 \(artist) 的作品，适合用轻快节奏开启一天。"
-        case 1:
-            return "下午是你稳定的收听时段，共 \(slot.count) 次记录；\(artist) 出现的频率最高，适合作为工作或通勤背景。"
-        case 2:
-            return "晚间是你最活跃的收听时间段之一，共 \(slot.count) 次记录；\(artist) 是你这段时间最常听的歌手。"
-        default:
-            return "深夜仍保持听歌习惯，共 \(slot.count) 次记录；\(artist) 陪你度过较晚的时段，注意适当降低音量。"
-        }
-    }
-
-    private var tipBanner: some View {
-        let top = topSlot
-        return HStack(alignment: .top, spacing: 9) {
-            Image(systemName: "checkmark.seal.fill")
-                .foregroundStyle(lbRGB(0x2FA35B))
-                .font(.subheadline)
-            Text("「\(top.name)」是你\(cache.rangeTitle)最活跃的收听时段，共 \(top.count) 次，占 \(top.percent)%。")
-                .font(.caption)
-                .foregroundStyle(lbRGB(0x2F6B47))
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(lbRGB(0xEAF6EE))
-        )
-    }
-}
-
-// MARK: - Listener tag card (reference image 2 top)
-
-private struct ListenerTagCard: View {
-    let cache: LBStatsCache
-
-    private var slots: [LBTimeSlot] { LBTimeSlot.make(hourCounts: cache.hourlyCounts) }
-    private var topSlot: LBTimeSlot {
-        slots.max(by: { $0.count < $1.count }) ?? slots[0]
-    }
-    private var topArtist: String {
-        cache.topArtists.first?.name ?? "暂无数据"
-    }
-    private var personaTitle: String {
-        switch topSlot.id {
-        case 0: return "晨间唤醒派"
-        case 1: return "午后漫步者"
-        case 2: return "晚间音乐玩家"
-        default: return "深夜耳机党"
-        }
-    }
-    private var personaSubtitle: String {
-        "ListenBrainz · \(cache.rangeTitle) · \(topSlot.name)偏好"
-    }
-    private var personaDescription: String {
-        if cache.totalListens == 0 {
-            return "还没有足够的收听记录，更新后会自动生成你的收听标签。"
-        }
-        return "你最常在\(topSlot.name)听歌，\(cache.rangeTitle)共 \(cache.totalListens) 次收听，\(topSlot.name)占 \(topSlot.percent)%；\(topArtist) 是你最常听的歌手。"
-    }
-    private var radarValues: [CGFloat] {
-        let maxCount = max(1, slots.map { $0.count }.max() ?? 1)
-        return slots.map { CGFloat($0.count) / CGFloat(maxCount) }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Text("我的收听标签")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(lbRGB(0x2F3745))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(lbRGB(0xF0F2F7)))
-                Text("\(cache.rangeTitle) · \(cache.totalListens) 次")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-
-            HStack(alignment: .top, spacing: 8) {
-                VStack(alignment: .leading, spacing: 9) {
-                    Text(personaTitle)
-                        .font(.title2.weight(.heavy))
-                        .foregroundStyle(lbRGB(0x12161E))
-                    Text(personaSubtitle)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(lbRGB(0x3F78D8))
-                    Text(personaDescription)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            tagChip("# \(topSlot.name) \(topSlot.percent)%")
-                            tagChip("# \(topArtist)", minScale: 0.55)
-                        }
-                        HStack(spacing: 6) {
-                            tagChip("# \(cache.rangeTitle) \(cache.totalListens) 次")
-                            tagChip("# 全部累计 \(lbFormatCount(cache.allTimeTotal)) 次", minScale: 0.55)
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                RadarChartView(
-                    values: radarValues,
-                    labels: ["早晨", "下午", "晚间", "深夜"],
-                    colors: slots.map { $0.color }
-                )
-                .frame(width: 120, height: 126)
-            }
-        }
-        .padding(18)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(LBTheme.card)
-                .shadow(color: LBTheme.cardShadow, radius: 18, x: 0, y: 8)
-        )
-    }
-
-    private func tagChip(_ text: String, minScale: CGFloat = 0.75) -> some View {
-        Text(text)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(lbRGB(0x343C4A))
-            .lineLimit(1)
-            .minimumScaleFactor(minScale)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(Capsule().fill(lbRGB(0xEFEFF4)))
-    }
-}
-
-private struct RadarChartView: View {
-    let values: [CGFloat]
-    let labels: [String]
-    let colors: [Color]
-
-    var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-            let center = CGPoint(x: w / 2.0, y: h / 2.0)
-            let radius = min(w, h) * 0.31
-
-            ZStack {
-                Canvas { context, _ in
-                    // Grid diamonds.
-                    for level in [CGFloat(0.34), CGFloat(0.67), CGFloat(1.0)] {
-                        var path = Path()
-                        for i in 0..<4 {
-                            let angle = -CGFloat.pi / 2.0 + CGFloat(i) * CGFloat.pi / 2.0
-                            let pt = CGPoint(
-                                x: center.x + cos(angle) * radius * level,
-                                y: center.y + sin(angle) * radius * level
-                            )
-                            if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
-                        }
-                        path.closeSubpath()
-                        context.stroke(path, with: .color(lbRGB(0xD9DEE8)), lineWidth: 0.8)
-                    }
-
-                    // Axes.
-                    for i in 0..<4 {
-                        let angle = -CGFloat.pi / 2.0 + CGFloat(i) * CGFloat.pi / 2.0
-                        let pt = CGPoint(
-                            x: center.x + cos(angle) * radius,
-                            y: center.y + sin(angle) * radius
-                        )
-                        var path = Path()
-                        path.move(to: center)
-                        path.addLine(to: pt)
-                        context.stroke(path, with: .color(lbRGB(0xE1E5ED)), lineWidth: 0.6)
-                    }
-
-                    // Data polygon.
-                    var data = Path()
-                    var points: [CGPoint] = []
-                    for i in 0..<4 {
-                        let value = i < values.count ? max(0, min(1, values[i])) : 0
-                        let angle = -CGFloat.pi / 2.0 + CGFloat(i) * CGFloat.pi / 2.0
-                        let pt = CGPoint(
-                            x: center.x + cos(angle) * radius * value,
-                            y: center.y + sin(angle) * radius * value
-                        )
-                        points.append(pt)
-                        if i == 0 { data.move(to: pt) } else { data.addLine(to: pt) }
-                    }
-                    data.closeSubpath()
-                    context.fill(data, with: .color(lbRGB(0x3F78D8, 0.16)))
-                    context.stroke(data, with: .color(lbRGB(0x3F78D8)), lineWidth: 1.5)
-
-                    for (i, pt) in points.enumerated() {
-                        let color = i < colors.count ? colors[i] : lbRGB(0x3F78D8)
-                        let rect = CGRect(x: pt.x - 3.0, y: pt.y - 3.0, width: 6.0, height: 6.0)
-                        context.fill(Path(ellipseIn: rect), with: .color(color))
-                    }
-                }
-
-                if labels.count >= 4 {
-                    Text(labels[0])
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .position(x: w / 2.0, y: 8)
-                    Text(labels[1])
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .position(x: w - 13, y: h / 2.0)
-                    Text(labels[2])
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .position(x: w / 2.0, y: h - 8)
-                    Text(labels[3])
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .position(x: 13, y: h / 2.0)
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Trend card (reference image 2 bottom)
-
-private struct TrendCard: View {
-    let cache: LBStatsCache
-
-    private var unit: LBChartUnit { cache.effectiveChartUnit }
-    private var total: Int { cache.totalListens }
-    private var previous: Int? { cache.previousTotal }
-
-    private var deltaText: String {
-        guard let prev = previous else { return "全部历史" }
-        if prev == 0 {
-            return total > 0 ? "新增 \(total) 次" : "持平"
-        }
-        let pct = Double(total - prev) / Double(prev) * 100.0
-        let sign = pct >= 0 ? "+" : ""
-        return "\(sign)\(Int(pct.rounded()))%"
-    }
-
-    private var deltaColor: Color {
-        guard let prev = previous else { return .secondary }
-        return total >= prev ? lbRGB(0x2D9C55) : lbRGB(0xC04D4D)
-    }
-
-    private var compareText: String {
-        if let prev = previous {
-            return "\(cache.compareTitle) \(prev) 次 → \(cache.rangeTitle) \(total) 次"
-        }
-        return "\(cache.rangeTitle)累计 \(total) 次"
-    }
 
     private var average: Double {
-        Double(total) / Double(max(1, cache.averageDivisor))
+        guard !cache.dailyActivity.isEmpty else { return 0 }
+        return Double(cache.totalListens) / Double(cache.dailyActivity.count)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(cache.trendTitle)
-                    .font(.title3.weight(.heavy))
-                    .foregroundStyle(lbRGB(0x151A24))
-                Text(cache.trendSubtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            HStack(spacing: 9) {
-                statTile(label: cache.rangeTitle, value: "\(total)", unit: "次", color: lbRGB(0x2D9C55))
-                statTile(label: unit.averageLabel, value: String(format: "%.1f", average), unit: "次", color: lbRGB(0x3F78D8))
-                statTile(label: "全部累计", value: lbFormatCount(cache.allTimeTotal), unit: "次", color: lbRGB(0x151A24))
-            }
-
-            VStack(spacing: 8) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("较上期")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(lbRGB(0x1C2430))
-                    Spacer()
-                    Text(compareText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        LBCardBox(title: "Listening Activity", subtitle: "\(cache.range.englishTitle) · \(cache.totalListens) listens") {
+            VStack(spacing: 10) {
+                Canvas { context, size in
+                    let values = cache.dailyActivity.map { $0.count }
+                    let maxV = max(1, values.max() ?? 1)
+                    let left: CGFloat = 26
+                    let bottom: CGFloat = 20
+                    let top: CGFloat = 8
+                    let right: CGFloat = 8
+                    let plotW = max(1, size.width - left - right)
+                    let plotH = max(1, size.height - top - bottom)
+                    let ySteps = 3
+                    for i in 0...ySteps {
+                        let y = top + plotH * CGFloat(i) / CGFloat(ySteps)
+                        var line = Path()
+                        line.move(to: CGPoint(x: left, y: y))
+                        line.addLine(to: CGPoint(x: size.width - right, y: y))
+                        context.stroke(line, with: .color(LBV2Theme.grid), lineWidth: 0.6)
+                        let val = Int(round(Double(maxV) * Double(ySteps - i) / Double(ySteps)))
+                        let txt = Text("\(val)").font(.system(size: 8)).foregroundColor(LBV2Theme.secondary)
+                        context.draw(txt, at: CGPoint(x: left - 13, y: y), anchor: .center)
+                    }
+                    guard !values.isEmpty else { return }
+                    let n = values.count
+                    let slot = plotW / CGFloat(n)
+                    let barW = max(2.0, min(16.0, slot * 0.68))
+                    for (i, v) in values.enumerated() {
+                        let h = plotH * CGFloat(v) / CGFloat(maxV)
+                        let x = left + slot * (CGFloat(i) + 0.5) - barW / 2
+                        let rect = CGRect(x: x, y: top + plotH - h, width: barW, height: max(v > 0 ? 2 : 0, h))
+                        let path = Path(roundedRect: rect, cornerRadius: min(3, barW / 2))
+                        context.fill(path, with: .color(v > 0 ? LBV2Theme.orange : LBV2Theme.grid.opacity(0.5)))
+                    }
+                    let labelStep = max(1, Int(ceil(Double(n) / 7.0)))
+                    var lastX: CGFloat = -100
+                    for (i, day) in cache.dailyActivity.enumerated() {
+                        if i % labelStep != 0 && i != n - 1 { continue }
+                        let x = left + slot * (CGFloat(i) + 0.5)
+                        if x - lastX < 26 && i != n - 1 { continue }
+                        lastX = x
+                        let txt = Text(day.day).font(.system(size: 8)).foregroundColor(LBV2Theme.secondary)
+                        context.draw(txt, at: CGPoint(x: x, y: size.height - 7), anchor: .center)
+                    }
                 }
-                HStack(alignment: .firstTextBaseline) {
-                    Text("\(cache.rangeTitle)收听变化")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(deltaText)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(deltaColor)
-                        .monospacedDigit()
+                .frame(height: 155)
+                HStack {
+                    statCell(value: "\(cache.totalListens)", label: "总收听")
+                    Divider().frame(height: 24)
+                    statCell(value: String(format: "%.1f", average), label: "\(cache.range.averageLabel) / \(cache.range.chartUnitLabel)")
                 }
-            }
-
-            DailyTrendChart(days: cache.dailyActivity)
-                .frame(height: 188)
-                .padding(.horizontal, 8)
-                .padding(.top, 8)
-                .padding(.bottom, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(lbRGB(0xF2F4F8))
-                )
-
-            HStack(spacing: 16) {
-                HStack(spacing: 5) {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(lbRGB(0x2D9C55))
-                        .frame(width: 8, height: 8)
-                    Text("每\(unit.unitName)收听（次）")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                HStack(spacing: 5) {
-                    Capsule()
-                        .fill(lbRGB(0x3F78D8))
-                        .frame(width: 12, height: 2)
-                    Text("3 期均值")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Text(cache.isComplete ? "全量记录" : "部分记录")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                .padding(.horizontal, 4)
             }
         }
-        .padding(18)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(LBTheme.card)
-                .shadow(color: LBTheme.cardShadow, radius: 18, x: 0, y: 8)
-        )
     }
 
-    private func statTile(label: String, value: String, unit: String, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func statCell(value: String, label: String) -> some View {
+        VStack(spacing: 2) {
+            Text(value)
+                .font(.system(size: 16, weight: .bold, design: .rounded))
+                .foregroundColor(LBV2Theme.primary)
             Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(value)
-                    .font(.system(size: 21, weight: .heavy, design: .rounded))
-                    .foregroundStyle(color)
-                    .minimumScaleFactor(0.65)
-                    .lineLimit(1)
-                Text(unit)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+                .font(.system(size: 10))
+                .foregroundColor(LBV2Theme.secondary)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 11)
-        .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(lbRGB(0xF2F4F8))
-        )
+        .frame(maxWidth: .infinity)
     }
 }
 
-private struct DailyTrendChart: View {
-    let days: [LBDay]
+// MARK: - Album collage
+
+private struct LBAlbumCollageCard: View {
+    let cache: LBStatsCache
 
     var body: some View {
-        Canvas { context, size in
-            guard !days.isEmpty else { return }
-            let left: CGFloat = 24
-            let right: CGFloat = 8
-            let top: CGFloat = 10
-            let bottom: CGFloat = 22
-            let plotW = max(1, size.width - left - right)
-            let plotH = max(1, size.height - top - bottom)
-            let maxCount = max(1, days.map { $0.count }.max() ?? 1)
-            let yMax = Double(maxCount) * 1.18
-
-            // Horizontal grid lines and y-axis labels.
-            let gridLevels = [0.0, yMax / 2.0, yMax]
-            for (idx, value) in gridLevels.enumerated() {
-                let ratio = CGFloat(value / yMax)
-                let y = top + plotH * (1.0 - ratio)
-                var line = Path()
-                line.move(to: CGPoint(x: left, y: y))
-                line.addLine(to: CGPoint(x: size.width - right, y: y))
-                context.stroke(
-                    line,
-                    with: .color(lbRGB(0xDDE2EA)),
-                    style: StrokeStyle(lineWidth: 0.8, dash: idx == 1 ? [3, 3] : [])
-                )
-                let label = Text("\(Int(value.rounded()))")
-                    .font(.system(size: 8))
-                    .foregroundColor(lbRGB(0x8A93A3))
-                context.draw(label, at: CGPoint(x: left - 10, y: y))
-            }
-
-            let count = days.count
-            let slot = plotW / CGFloat(max(count, 1))
-            let barW = min(12.0, max(2.5, slot * 0.50))
-            let labelStride = max(1, Int(ceil(Double(count) / 6.0)))
-            var points: [CGPoint] = []
-
-            for (i, day) in days.enumerated() {
-                let cx = left + slot * CGFloat(i) + slot / 2.0
-                let height = max(1.5, CGFloat(Double(day.count) / yMax) * plotH)
-                let rect = CGRect(
-                    x: cx - barW / 2.0,
-                    y: top + plotH - height,
-                    width: barW,
-                    height: height
-                )
-                let isLast = (i == count - 1)
-                let fill = isLast ? lbRGB(0x2D9C55) : lbRGB(0xCDD4DF)
-                context.fill(Path(roundedRect: rect, cornerRadius: 3.0), with: .color(fill))
-                points.append(CGPoint(x: cx, y: top + plotH - height))
-
-                if i % labelStride == 0 || isLast {
-                    let label = Text(day.label)
-                        .font(.system(size: 8))
-                        .foregroundColor(lbRGB(0x7E8796))
-                    context.draw(label, at: CGPoint(x: cx, y: size.height - 8))
-                }
-            }
-
-            // 3-period moving average line.
-            if count >= 2 {
-                var maValues: [Double] = []
-                for i in 0..<count {
-                    let start = max(0, i - 2)
-                    let slice = days[start...i]
-                    let avg = Double(slice.reduce(0) { $0 + $1.count }) / Double(slice.count)
-                    maValues.append(avg)
-                }
-                var line = Path()
-                for (i, value) in maValues.enumerated() {
-                    let cx = left + slot * CGFloat(i) + slot / 2.0
-                    let y = top + plotH - CGFloat(value / yMax) * plotH
-                    let pt = CGPoint(x: cx, y: y)
-                    if i == 0 { line.move(to: pt) } else { line.addLine(to: pt) }
-                }
-                context.stroke(
-                    line,
-                    with: .color(lbRGB(0x3F78D8)),
-                    style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round)
-                )
-                if let last = points.last {
-                    let r = CGRect(x: last.x - 2.8, y: last.y - 2.8, width: 5.6, height: 5.6)
-                    context.fill(Path(ellipseIn: r), with: .color(lbRGB(0x3F78D8)))
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Ranking / recent cards
-
-private struct LBRankRow: Identifiable {
-    let id = UUID()
-    let rank: Int
-    let title: String
-    let subtitle: String?
-    let count: Int
-}
-
-private struct LBRankingCard: View {
-    let title: String
-    let subtitle: String
-    let rows: [LBRankRow]
-
-    private var maxCount: Int {
-        max(1, rows.map { $0.count }.max() ?? 1)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title)
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(lbRGB(0x151A24))
-                Spacer()
-                Text(subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-            }
-
-            if rows.isEmpty {
-                Text("暂无排行数据")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 6)
+        LBCardBox(title: "Album Collage", subtitle: "\(cache.range.englishTitle) · top albums") {
+            if cache.topAlbums.isEmpty {
+                emptyRow("暂无专辑封面数据")
             } else {
-                ForEach(rows) { row in
-                    HStack(alignment: .top, spacing: 10) {
-                        Text("\(row.rank)")
-                            .font(.system(size: 13, weight: .heavy, design: .rounded))
-                            .foregroundStyle(row.rank <= 3 ? lbRGB(0x3F78D8) : lbRGB(0x98A0AE))
-                            .frame(width: 18, alignment: .center)
-                            .padding(.top, 1)
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(row.title)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(lbRGB(0x1C2430))
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                Text("\(row.count) 次")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                            }
-                            if let sub = row.subtitle, !sub.isEmpty {
-                                Text(sub)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            GeometryReader { g in
-                                ZStack(alignment: .leading) {
-                                    Capsule()
-                                        .fill(lbRGB(0xF0F2F7))
-                                    Capsule()
-                                        .fill(lbRGB(0x4C7DF0).opacity(row.rank == 1 ? 0.95 : 0.55))
-                                        .frame(width: max(4, g.size.width * CGFloat(row.count) / CGFloat(maxCount)))
-                                }
-                            }
-                            .frame(height: 5)
+                let items = Array(cache.topAlbums.prefix(6))
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                    ForEach(items) { album in
+                        LBArtworkView(
+                            source: album.coverURL,
+                            query: album.artist.isEmpty ? album.release : "\(album.artist) \(album.release)",
+                            kind: .album,
+                            corner: 8
+                        )
+                        .aspectRatio(1, contentMode: .fit)
+                    }
+                    if items.count < 6 {
+                        ForEach(0..<(6 - items.count), id: \.self) { _ in
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(LBV2Theme.cardSoft)
+                                .aspectRatio(1, contentMode: .fit)
                         }
                     }
                 }
             }
         }
-        .padding(18)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(LBTheme.card)
-                .shadow(color: LBTheme.cardShadow, radius: 18, x: 0, y: 8)
-        )
+    }
+
+    private func emptyRow(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundColor(LBV2Theme.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 18)
     }
 }
 
-private struct RecentListensCard: View {
-    let listens: [LBListen]
-    let rangeTitle: String
+// MARK: - Top artists / albums / tracks
+
+private struct LBTopArtistsCard: View {
+    let cache: LBStatsCache
+    @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("最近收听 · \(rangeTitle)")
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(lbRGB(0x151A24))
-                Spacer()
-                Text("ListenBrainz")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-
-            if listens.isEmpty {
-                Text("暂无最近收听记录")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                ForEach(Array(listens.enumerated()), id: \.element.id) { _, item in
+        LBCardBox(title: "Top Artists", subtitle: "\(cache.range.englishTitle) · \(cache.topArtists.count) artists") {
+            let items = expanded ? cache.topArtists : Array(cache.topArtists.prefix(5))
+            VStack(spacing: 10) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, artist in
                     HStack(spacing: 10) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(lbRGB(0xEEF3FF))
-                                .frame(width: 32, height: 32)
-                            Image(systemName: "music.note")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(lbRGB(0x3F78D8))
-                        }
+                        LBArtworkView(source: artist.imageURL, query: artist.name, kind: .artist, corner: 19)
+                            .frame(width: 38, height: 38)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(item.track)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(lbRGB(0x1C2430))
+                            Text(artist.name)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(LBV2Theme.primary)
                                 .lineLimit(1)
-                            Text(item.artist)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text("#\(idx + 1)")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundColor(LBV2Theme.secondary)
+                        }
+                        Spacer(minLength: 6)
+                        Text("\(artist.count)")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(LBV2Theme.primary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(LBV2Theme.cardSoft))
+                    }
+                }
+                if cache.topArtists.count > 5 {
+                    expandButton(expanded: $expanded)
+                }
+            }
+        }
+    }
+}
+
+private struct LBTopAlbumsCard: View {
+    let cache: LBStatsCache
+    @State private var expanded = false
+
+    var body: some View {
+        LBCardBox(title: "Top Albums", subtitle: "\(cache.range.englishTitle) · \(cache.topAlbums.count) albums") {
+            let items = expanded ? cache.topAlbums : Array(cache.topAlbums.prefix(5))
+            VStack(spacing: 10) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, album in
+                    HStack(spacing: 10) {
+                        LBArtworkView(
+                            source: album.coverURL,
+                            query: album.artist.isEmpty ? album.release : "\(album.artist) \(album.release)",
+                            kind: .album,
+                            corner: 8
+                        )
+                        .frame(width: 42, height: 42)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(album.release)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(LBV2Theme.primary)
+                                .lineLimit(1)
+                            Text(album.artist.isEmpty ? "未知歌手" : album.artist)
+                                .font(.system(size: 10))
+                                .foregroundColor(LBV2Theme.secondary)
                                 .lineLimit(1)
                         }
-                        Spacer(minLength: 4)
-                        Text(lbShortDate(item.listenedAt))
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .monospacedDigit()
+                        Spacer(minLength: 6)
+                        Text("\(album.count)")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(LBV2Theme.primary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(LBV2Theme.cardSoft))
                     }
-                    if item.id != listens.last?.id {
-                        Divider().overlay(lbRGB(0xEEF0F4))
+                }
+                if cache.topAlbums.count > 5 {
+                    expandButton(expanded: $expanded)
+                }
+            }
+        }
+    }
+}
+
+private struct LBTopTracksCard: View {
+    let cache: LBStatsCache
+    @State private var expanded = false
+
+    var body: some View {
+        LBCardBox(title: "Top Tracks", subtitle: "\(cache.range.englishTitle) · \(cache.topRecordings.count) tracks") {
+            let items = expanded ? cache.topRecordings : Array(cache.topRecordings.prefix(5))
+            VStack(spacing: 10) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, track in
+                    HStack(spacing: 10) {
+                        LBArtworkView(
+                            source: track.coverURL,
+                            query: track.artist.isEmpty ? track.track : "\(track.artist) \(track.track)",
+                            kind: .track,
+                            corner: 8
+                        )
+                        .frame(width: 42, height: 42)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.track)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(LBV2Theme.primary)
+                                .lineLimit(1)
+                            Text(track.artist.isEmpty ? "未知歌手" : track.artist)
+                                .font(.system(size: 10))
+                                .foregroundColor(LBV2Theme.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 6)
+                        Text("\(track.count)")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(LBV2Theme.primary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(LBV2Theme.cardSoft))
+                    }
+                }
+                if cache.topRecordings.count > 5 {
+                    expandButton(expanded: $expanded)
+                }
+            }
+        }
+    }
+}
+
+private func expandButton(expanded: Binding<Bool>) -> some View {
+    Button {
+        withAnimation(.easeInOut(duration: 0.18)) { expanded.wrappedValue.toggle() }
+    } label: {
+        Text(expanded.wrappedValue ? "收起" : "展开全部")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundColor(LBV2Theme.accent)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 10).fill(LBV2Theme.accent.opacity(0.10)))
+    }
+    .buttonStyle(.plain)
+}
+
+// MARK: - Daily activity heatmap
+
+private struct LBDailyHeatmapCard: View {
+    let cache: LBStatsCache
+
+    var body: some View {
+        LBCardBox(title: "Daily Activity", subtitle: "weekday × hour · \(cache.range.englishTitle)") {
+            let maxCount = max(1, cache.weekdayHourCounts.map(\.count).max() ?? 1)
+            let weekdayNames = ["一", "二", "三", "四", "五", "六", "日"]
+            let cells: [Int: Int] = Dictionary(uniqueKeysWithValues: cache.weekdayHourCounts.map { ($0.weekday * 24 + $0.hour, $0.count) })
+            VStack(spacing: 4) {
+                HStack(spacing: 2) {
+                    Text("").frame(width: 16)
+                    ForEach(0..<24, id: \.self) { h in
+                        Text(h % 2 == 0 ? "\(h)" : "")
+                            .font(.system(size: 6.5))
+                            .foregroundColor(LBV2Theme.secondary)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                ForEach(0..<7, id: \.self) { w in
+                    HStack(spacing: 2) {
+                        Text(weekdayNames[w])
+                            .font(.system(size: 8, weight: .medium))
+                            .foregroundColor(LBV2Theme.secondary)
+                            .frame(width: 16)
+                        ForEach(0..<24, id: \.self) { h in
+                            let c = cells[w * 24 + h] ?? 0
+                            let ratio = Double(c) / Double(maxCount)
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(c == 0 ? LBV2Theme.grid.opacity(0.6) : heatColor(ratio))
+                                .frame(maxWidth: .infinity)
+                                .aspectRatio(1, contentMode: .fit)
+                        }
+                    }
+                }
+                HStack(spacing: 5) {
+                    Text("少")
+                    ForEach(0..<5, id: \.self) { i in
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(i == 0 ? LBV2Theme.grid.opacity(0.6) : heatColor(Double(i) / 4.0))
+                            .frame(width: 9, height: 9)
+                    }
+                    Text("多")
+                    Spacer()
+                    Text("峰值 \(maxCount) 次")
+                }
+                .font(.system(size: 8))
+                .foregroundColor(LBV2Theme.secondary)
+            }
+        }
+    }
+
+    private func heatColor(_ ratio: Double) -> Color {
+        let r = max(0.0, min(1.0, ratio))
+        return Color(red: 0.78 + 0.18 * r, green: 0.34 + 0.38 * r, blue: 0.18 + 0.12 * r)
+            .opacity(0.35 + 0.65 * r)
+    }
+}
+
+// MARK: - Artist activity / decade / evolution / genre
+
+private struct LBArtistActivityCard: View {
+    let cache: LBStatsCache
+
+    var body: some View {
+        LBCardBox(title: "Artist Activity", subtitle: "top artists · \(cache.range.englishTitle)") {
+            let items = Array(cache.topArtists.prefix(4))
+            if items.isEmpty {
+                Text("暂无歌手数据").font(.system(size: 11)).foregroundColor(LBV2Theme.secondary).frame(maxWidth: .infinity).padding(.vertical, 16)
+            } else {
+                let maxV = max(1, items.map(\.count).max() ?? 1)
+                VStack(spacing: 8) {
+                    Canvas { context, size in
+                        let left: CGFloat = 22
+                        let bottom: CGFloat = 22
+                        let top: CGFloat = 10
+                        let right: CGFloat = 8
+                        let plotW = max(1, size.width - left - right)
+                        let plotH = max(1, size.height - top - bottom)
+                        let steps = 4
+                        for i in 0...steps {
+                            let y = top + plotH * CGFloat(i) / CGFloat(steps)
+                            var line = Path()
+                            line.move(to: CGPoint(x: left, y: y))
+                            line.addLine(to: CGPoint(x: size.width - right, y: y))
+                            context.stroke(line, with: .color(LBV2Theme.grid), lineWidth: 0.6)
+                            let v = Int(round(Double(maxV) * Double(steps - i) / Double(steps)))
+                            let txt = Text("\(v)").font(.system(size: 8)).foregroundColor(LBV2Theme.secondary)
+                            context.draw(txt, at: CGPoint(x: left - 11, y: y), anchor: .center)
+                        }
+                        let n = items.count
+                        let slot = plotW / CGFloat(n)
+                        let barW = min(34.0, slot * 0.58)
+                        for (i, item) in items.enumerated() {
+                            let h = plotH * CGFloat(item.count) / CGFloat(maxV)
+                            let x = left + slot * (CGFloat(i) + 0.5) - barW / 2
+                            let rect = CGRect(x: x, y: top + plotH - h, width: barW, height: max(2, h))
+                            let path = Path(roundedRect: rect, cornerRadius: 4)
+                            let color = LBV2Theme.palette[i % LBV2Theme.palette.count]
+                            context.fill(path, with: .linearGradient(
+                                Gradient(colors: [color.opacity(0.98), color.opacity(0.42)]),
+                                startPoint: CGPoint(x: x, y: top + plotH - h),
+                                endPoint: CGPoint(x: x, y: top + plotH)
+                            ))
+                            let valTxt = Text("\(item.count)").font(.system(size: 8, weight: .semibold)).foregroundColor(LBV2Theme.primary)
+                            context.draw(valTxt, at: CGPoint(x: left + slot * (CGFloat(i) + 0.5), y: top + plotH - h - 7), anchor: .center)
+                            let short = item.name.count > 6 ? String(item.name.prefix(6)) + "…" : item.name
+                            let nameTxt = Text(short).font(.system(size: 8)).foregroundColor(LBV2Theme.secondary)
+                            context.draw(nameTxt, at: CGPoint(x: left + slot * (CGFloat(i) + 0.5), y: size.height - 8), anchor: .center)
+                        }
+                    }
+                    .frame(height: 130)
+                    HStack(spacing: 10) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
+                            HStack(spacing: 4) {
+                                LBGenreBadge(index: i, size: 7)
+                                Text(item.name).font(.system(size: 9)).foregroundColor(LBV2Theme.secondary).lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
                     }
                 }
             }
         }
-        .padding(18)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(LBTheme.card)
-                .shadow(color: LBTheme.cardShadow, radius: 18, x: 0, y: 8)
-        )
+    }
+}
+
+private struct LBDecadeCard: View {
+    let cache: LBStatsCache
+
+    var body: some View {
+        LBCardBox(title: "Music By Decade", subtitle: "release decade · \(cache.range.englishTitle)") {
+            if cache.decadeCounts.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "calendar").font(.system(size: 18)).foregroundColor(LBV2Theme.secondary)
+                    Text("ListenBrainz 记录中暂无发行年代信息")
+                        .font(.system(size: 11))
+                        .foregroundColor(LBV2Theme.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 18)
+            } else {
+                let items = cache.decadeCounts
+                let maxV = max(1, items.map(\.count).max() ?? 1)
+                VStack(spacing: 8) {
+                    Canvas { context, size in
+                        let left: CGFloat = 22
+                        let bottom: CGFloat = 20
+                        let top: CGFloat = 8
+                        let right: CGFloat = 8
+                        let plotW = max(1, size.width - left - right)
+                        let plotH = max(1, size.height - top - bottom)
+                        let steps = 3
+                        for i in 0...steps {
+                            let y = top + plotH * CGFloat(i) / CGFloat(steps)
+                            var line = Path()
+                            line.move(to: CGPoint(x: left, y: y))
+                            line.addLine(to: CGPoint(x: size.width - right, y: y))
+                            context.stroke(line, with: .color(LBV2Theme.grid), lineWidth: 0.6)
+                            let v = Int(round(Double(maxV) * Double(steps - i) / Double(steps)))
+                            let txt = Text("\(v)").font(.system(size: 8)).foregroundColor(LBV2Theme.secondary)
+                            context.draw(txt, at: CGPoint(x: left - 11, y: y), anchor: .center)
+                        }
+                        let n = items.count
+                        let slot = plotW / CGFloat(n)
+                        let barW = max(4, min(22, slot * 0.56))
+                        for (i, item) in items.enumerated() {
+                            let h = plotH * CGFloat(item.count) / CGFloat(maxV)
+                            let x = left + slot * (CGFloat(i) + 0.5) - barW / 2
+                            let rect = CGRect(x: x, y: top + plotH - h, width: barW, height: max(2, h))
+                            context.fill(Path(roundedRect: rect, cornerRadius: 3), with: .color(LBV2Theme.orange))
+                            let valTxt = Text("\(item.count)").font(.system(size: 8)).foregroundColor(LBV2Theme.secondary)
+                            context.draw(valTxt, at: CGPoint(x: left + slot * (CGFloat(i) + 0.5), y: top + plotH - h - 7), anchor: .center)
+                            let label = item.decade
+                            let txt = Text(label).font(.system(size: 8)).foregroundColor(LBV2Theme.secondary)
+                            context.draw(txt, at: CGPoint(x: left + slot * (CGFloat(i) + 0.5), y: size.height - 8), anchor: .center)
+                        }
+                    }
+                    .frame(height: 125)
+                }
+            }
+        }
+    }
+}
+
+private struct LBArtistEvolutionCard: View {
+    let cache: LBStatsCache
+
+    var body: some View {
+        LBCardBox(title: "Artist Evolution", subtitle: "top 5 artists over time") {
+            if cache.evolutionSeries.isEmpty || cache.evolutionLabels.isEmpty {
+                Text("暂无趋势数据")
+                    .font(.system(size: 11))
+                    .foregroundColor(LBV2Theme.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
+            } else {
+                VStack(spacing: 10) {
+                    Canvas { context, size in
+                        let left: CGFloat = 8
+                        let right: CGFloat = 8
+                        let top: CGFloat = 8
+                        let bottom: CGFloat = 18
+                        let plotW = max(1, size.width - left - right)
+                        let plotH = max(1, size.height - top - bottom)
+                        let n = cache.evolutionLabels.count
+                        let series = cache.evolutionSeries
+                        var totals: [Int] = []
+                        for x in 0..<n {
+                            var total = 0
+                            for s in series where x < s.values.count { total += s.values[x] }
+                            totals.append(total)
+                        }
+                        let maxV = max(1, totals.max() ?? 1)
+                        for i in 0..<3 {
+                            let y = top + plotH * CGFloat(i) / 2
+                            var line = Path()
+                            line.move(to: CGPoint(x: left, y: y))
+                            line.addLine(to: CGPoint(x: size.width - right, y: y))
+                            context.stroke(line, with: .color(LBV2Theme.grid), lineWidth: 0.6)
+                        }
+                        guard n > 0 else { return }
+                        var cumulative = Array(repeating: 0.0, count: n)
+                        for (si, s) in series.enumerated() {
+                            var topPath = Path()
+                            var bottomPath = Path()
+                            for x in 0..<n {
+                                let px = left + plotW * CGFloat(x) / CGFloat(max(1, n - 1))
+                                let val = x < s.values.count ? s.values[x] : 0
+                                let lower = cumulative[x]
+                                let upper = lower + Double(val)
+                                let pyUpper = top + plotH - plotH * CGFloat(upper / Double(maxV))
+                                let pyLower = top + plotH - plotH * CGFloat(lower / Double(maxV))
+                                if x == 0 {
+                                    topPath.move(to: CGPoint(x: px, y: pyUpper))
+                                    bottomPath.move(to: CGPoint(x: px, y: pyLower))
+                                } else {
+                                    topPath.addLine(to: CGPoint(x: px, y: pyUpper))
+                                    bottomPath.addLine(to: CGPoint(x: px, y: pyLower))
+                                }
+                                cumulative[x] = upper
+                            }
+                            let reversed = (0..<n).reversed().map { idx -> CGPoint in
+                                let px = left + plotW * CGFloat(idx) / CGFloat(max(1, n - 1))
+                                let lower = cumulative[idx] - Double(idx < s.values.count ? s.values[idx] : 0)
+                                let pyLower = top + plotH - plotH * CGFloat(lower / Double(maxV))
+                                return CGPoint(x: px, y: pyLower)
+                            }
+                            for pt in reversed { bottomPath.addLine(to: pt) }
+                            bottomPath.closeSubpath()
+                            let color = LBV2Theme.palette[si % LBV2Theme.palette.count]
+                            context.fill(bottomPath, with: .color(color.opacity(0.66)))
+                            context.stroke(topPath, with: .color(color), lineWidth: 1.2)
+                        }
+                        let step = max(1, n / 5)
+                        for x in stride(from: 0, to: n, by: step) {
+                            let px = left + plotW * CGFloat(x) / CGFloat(max(1, n - 1))
+                            let txt = Text(cache.evolutionLabels[x]).font(.system(size: 8)).foregroundColor(LBV2Theme.secondary)
+                            context.draw(txt, at: CGPoint(x: px, y: size.height - 7), anchor: .center)
+                        }
+                    }
+                    .frame(height: 150)
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 5) {
+                        ForEach(Array(series.enumerated()), id: \.element.id) { i, s in
+                            HStack(spacing: 5) {
+                                RoundedRectangle(cornerRadius: 2)
+                                    .fill(LBV2Theme.palette[i % LBV2Theme.palette.count])
+                                    .frame(width: 9, height: 9)
+                                Text(s.name).font(.system(size: 10)).foregroundColor(LBV2Theme.secondary).lineLimit(1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct LBGenreActivityCard: View {
+    let cache: LBStatsCache
+
+    var body: some View {
+        LBCardBox(title: "Genre Activity", subtitle: "\(cache.range.englishTitle) · genres") {
+            if cache.genreCounts.isEmpty {
+                VStack(spacing: 8) {
+                    Circle()
+                        .stroke(LBV2Theme.grid, style: StrokeStyle(lineWidth: 14, dash: [3, 3]))
+                        .frame(width: 86, height: 86)
+                        .overlay(
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 19))
+                                .foregroundColor(LBV2Theme.secondary)
+                        )
+                    Text("ListenBrainz 记录中暂无流派标签")
+                        .font(.system(size: 11))
+                        .foregroundColor(LBV2Theme.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            } else {
+                let total = max(1, cache.genreCounts.reduce(0) { $0 + $1.count })
+                HStack(alignment: .center, spacing: 16) {
+                    Canvas { context, size in
+                        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                        let radius = min(size.width, size.height) / 2 - 8
+                        var start = -Double.pi / 2
+                        for (i, g) in cache.genreCounts.enumerated() {
+                            let fraction = Double(g.count) / Double(total)
+                            let end = start + fraction * Double.pi * 2
+                            var p = Path()
+                            p.move(to: center)
+                            p.addArc(center: center, radius: radius, startAngle: .radians(start), endAngle: .radians(end - 0.02), clockwise: false)
+                            p.closeSubpath()
+                            context.fill(p, with: .color(LBV2Theme.palette[i % LBV2Theme.palette.count]))
+                            start = end
+                        }
+                        let hole = Path(ellipseIn: CGRect(x: center.x - radius * 0.58, y: center.y - radius * 0.58,
+                                                          width: radius * 1.16, height: radius * 1.16))
+                        context.fill(hole, with: .color(LBV2Theme.card))
+                        let txt = Text("\(cache.genreCounts.count)").font(.system(size: 17, weight: .bold)).foregroundColor(LBV2Theme.primary)
+                        context.draw(txt, at: CGPoint(x: center.x, y: center.y - 4), anchor: .center)
+                        let sub = Text("流派").font(.system(size: 8)).foregroundColor(LBV2Theme.secondary)
+                        context.draw(sub, at: CGPoint(x: center.x, y: center.y + 12), anchor: .center)
+                    }
+                    .frame(width: 118, height: 118)
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(cache.genreCounts.prefix(5).enumerated()), id: \.element.id) { i, g in
+                            HStack(spacing: 6) {
+                                LBGenreBadge(index: i, size: 8)
+                                Text(g.genre).font(.system(size: 11, weight: .medium)).foregroundColor(LBV2Theme.primary).lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text("\(g.count)").font(.system(size: 10, design: .monospaced)).foregroundColor(LBV2Theme.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Recent listens
+
+private struct LBRecentListensCard: View {
+    let cache: LBStatsCache
+
+    var body: some View {
+        LBCardBox(title: "Recent Listens", subtitle: "latest scrobbles · \(cache.range.englishTitle)") {
+            if cache.recentListens.isEmpty {
+                Text("暂无最近收听记录").font(.system(size: 11)).foregroundColor(LBV2Theme.secondary).frame(maxWidth: .infinity).padding(.vertical, 14)
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(Array(cache.recentListens.prefix(8).enumerated()), id: \.element.id) { _, l in
+                        HStack(spacing: 10) {
+                            LBArtworkView(
+                                source: nil,
+                                query: l.release.isEmpty ? "\(l.artist) \(l.track)" : "\(l.artist) \(l.release)",
+                                kind: .track,
+                                corner: 7
+                            )
+                            .frame(width: 38, height: 38)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(l.track.isEmpty ? "未知曲目" : l.track)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(LBV2Theme.primary)
+                                    .lineLimit(1)
+                                Text(l.artist.isEmpty ? "未知歌手" : l.artist)
+                                    .font(.system(size: 10))
+                                    .foregroundColor(LBV2Theme.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Text(lbListenTime(l.listenedAt))
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundColor(LBV2Theme.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func lbListenTime(_ ts: Int) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M/d HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
     }
 }

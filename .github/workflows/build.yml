@@ -15,27 +15,26 @@ jobs:
       - name: Show toolchain
         run: |
           xcodebuild -version
-          xcrun -sdk iphoneos clang --version
+          xcrun -sdk iphoneos swiftc --version
 
-      - name: Build dylib (ObjC manager + SwiftUI settings/stats, arm64, min iOS 16.0)
+      - name: Build dylib (pure Swift, arm64, min iOS 16.0)
         run: |
           mkdir -p build
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
-            -fobjc-arc -O2 -Wall \
-            -c src/CodaListenBrainz.m -o build/CodaListenBrainz.o
           xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -sdk "$SDK" \
             -swift-version 5 -O -emit-library \
-            -module-name CodaListenBrainzSwift \
-            -import-objc-header src/CodaListenBrainzBridge.h \
+            -module-name CodaListenBrainz \
             -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaListenBrainz.dylib \
+            -Xlinker -init -Xlinker _CodaLBInit \
             -o CodaListenBrainz.dylib \
-            build/CodaListenBrainz.o src/CodaListenBrainzSwift.swift \
+            src/CodaListenBrainzManager.swift src/CodaListenBrainzSwift.swift \
             -framework UIKit -framework SwiftUI -framework Foundation \
-            -framework MediaPlayer -framework QuartzCore -framework CoreGraphics
+            -framework MediaPlayer -framework QuartzCore -framework CoreGraphics \
+            -framework CryptoKit
           file CodaListenBrainz.dylib
           otool -L CodaListenBrainz.dylib
-          otool -l CodaListenBrainz.dylib | grep -A2 LC_ID_DYLIB
+          otool -l CodaListenBrainz.dylib | grep -A3 -E 'LC_ID_DYLIB|LC_ROUTINES'
+          nm -gU CodaListenBrainz.dylib | grep -E 'CodaLBInit' || true
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
@@ -43,4 +42,3 @@ jobs:
           name: CodaListenBrainz-dylib
           path: CodaListenBrainz.dylib
           retention-days: 30
-
