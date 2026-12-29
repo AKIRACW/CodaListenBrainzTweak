@@ -8,7 +8,8 @@
 - 开始真实播放时发送 `playing_now`（可关）。
 - 达到门槛 `min(曲长 × 百分比, 240 秒)` 时提交一条 `single` 收听记录；默认门槛 50%。
 - 处理锁屏歌词改写 `MPMediaItemPropertyTitle` 的情况：缓存切歌时的真歌名/歌手/专辑，歌词行变化不误判切歌。
-- 防冷启动残留：只有看到 `elapsedPlaybackTime` 真正前进后才认为开始播放，避免把上次残留的 NowPlaying 信息误报。
+- 防冷启动残留：前台冷启动时只有看到 `elapsedPlaybackTime` 真正前进后才认为开始播放，避免把上次残留的 NowPlaying 信息误报。
+- 后台播放支持（v1.1.0）：应用在后台时若 NowPlaying 的播放速率 `rate > 0`，即使 `elapsedPlaybackTime` 暂未推进也判定为开始播放；已听时长改按墙钟时间累计，并在切歌/暂停/清空时补记上次回调到当前的时间，后台自动切歌也能正常提交 `playing_now` 和 `single`。
 - 离线失败的单条记录进入待重试队列（最多 80 条），联网/重启/回到前台/登录成功时自动重试。
 - 屏幕右侧有一个可拖动的 **LB** 悬浮球，点开设置面板：
   - 粘贴 ListenBrainz User Token 并在线校验保存；
@@ -60,7 +61,7 @@ python3 inject/inject_lb.py 官方Coda.ipa 输出.ipa CodaListenBrainz.dylib \
 面板日志和 `NSLog`（Console.app 里过滤 `[CodaLB]`）会记录：
 
 - 插件加载、Token 校验成功/失败；
-- 检测到的曲目、开始/结束播放、已听秒数；
+- 检测到的曲目（含前台/后台、rate、进度）、开始/结束播放、已听秒数；
 - 标题被歌词行改写时保留的真歌名；
 - `playing_now`/`single` 成功或失败、待重试队列变化。
 

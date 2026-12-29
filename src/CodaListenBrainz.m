@@ -27,7 +27,7 @@
 #import <objc/runtime.h>
 #import <math.h>
 
-static NSString * const kLBVersion = @"1.0.0";
+static NSString * const kLBVersion = @"1.1.0";
 static NSString * const kLBClientName = @"coda-listenbrainz-tweak";
 
 static NSString * const kLBTokenKey = @"CodaLBToken";
@@ -50,6 +50,7 @@ static const NSUInteger kLBMaxLogLines = 300;
 static const NSUInteger kLBMaxPending = 80;
 
 static void *gOrigSetNowPlayingInfo = NULL;
+static BOOL gHasSeenPlayback = NO;
 
 static NSString *LBString(id value) {
     if ([value isKindOfClass:[NSString class]]) return (NSString *)value;
@@ -89,6 +90,7 @@ static double LBNow(void) {
 @property (nonatomic) double duration;
 @property (nonatomic) double lastElapsed;
 @property (nonatomic) double lastObservedAt;
+@property (nonatomic) double lastRate;
 @property (nonatomic) double lastProgressAt;
 @property (nonatomic) double listenedSeconds;
 @property (nonatomic) double startedAt;
@@ -683,6 +685,9 @@ static double LBNow(void) {
 @property (nonatomic, copy) NSString *lastError;
 - (void)tick;
 - (void)appDidBecomeActive:(NSNotification *)note;
+- (void)appDidEnterBackground:(NSNotification *)note;
+- (NSString *)appStateLabel;
+- (void)creditCurrentTrackUpToNow;
 - (void)settingsClosedNotification:(NSNotification *)note;
 - (void)log:(NSString *)format, ...;
 - (void)logError:(NSString *)format, ...;
@@ -757,6 +762,10 @@ static double LBNow(void) {
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(appDidBecomeActive:)
                                                      name:UIApplicationDidBecomeActiveNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(appDidEnterBackground:)
+                                                     name:UIApplicationDidEnterBackgroundNotification
                                                    object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(settingsClosedNotification:)
@@ -962,7 +971,21 @@ static double LBNow(void) {
 - (void)appDidBecomeActive:(NSNotification *)note {
     [self appendLog:@"App 回到前台，刷新上报状态" isError:NO];
     [self ensureOverlay];
+    [self tick];
     [self flushPendingQueue];
+}
+
+- (void)appDidEnterBackground:(NSNotification *)note {
+    [self appendLog:@"App 进入后台，继续监听播放" isError:NO];
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    [self observeInfo:info];
+}
+
+- (NSString *)appStateLabel {
+    UIApplicationState state = [UIApplication sharedApplication].applicationState;
+    if (state == UIApplicationStateBackground) return @"后台";
+    if (state == UIApplicationStateInactive) return @"切换中";
+    return @"前台";
 }
 
 - (void)tick {
@@ -1140,6 +1163,26 @@ static double LBNow(void) {
 
 #pragma mark Playback monitoring
 
+- (void)creditCurrentTrackUpToNow {
+    CodaLBTrackState *cur = self.currentTrack;
+    if (!cur || !cur.confirmed || cur.lastRate <= 0.05) return;
+    double now = LBNow();
+    double dt = now - cur.lastObservedAt;
+    if (dt <= 0.0) {
+        cur.lastObservedAt = now;
+        return;
+    }
+    // In the background Coda may only push a new NowPlaying snapshot at track
+    // changes (or the timer may be throttled). Audio kept playing, so credit
+    // wall-clock time; cap it at the track length to guard against a suspended
+    // app coming back with a stale playback rate.
+    double cap = cur.duration > 1.0 ? cur.duration + 5.0 : 600.0;
+    if (dt > cap) dt = cap;
+    cur.listenedSeconds += dt;
+    cur.lastObservedAt = now;
+    [self maybeSubmitCurrentTrack];
+}
+
 - (void)observeInfo:(NSDictionary *)info {
     if (![NSThread isMainThread]) {
         NSDictionary *copy = [info isKindOfClass:[NSDictionary class]] ? [info copy] : nil;
@@ -1147,7 +1190,10 @@ static double LBNow(void) {
         return;
     }
     if (![info isKindOfClass:[NSDictionary class]]) {
-        if (self.currentTrack) [self finishCurrentTrackWithReason:@"播放信息清空"];
+        if (self.currentTrack) {
+            [self creditCurrentTrackUpToNow];
+            [self finishCurrentTrackWithReason:@"播放信息清空"];
+        }
         return;
     }
 
@@ -1159,23 +1205,27 @@ static double LBNow(void) {
     double rate = LBDouble(info[MPNowPlayingInfoPropertyPlaybackRate]);
 
     if (rawTitle.length == 0) {
-        if (self.currentTrack) [self finishCurrentTrackWithReason:@"播放信息清空"];
+        if (self.currentTrack) {
+            [self creditCurrentTrackUpToNow];
+            [self finishCurrentTrackWithReason:@"播放信息清空"];
+        }
         return;
     }
 
     double now = LBNow();
     CodaLBTrackState *cur = self.currentTrack;
+    if (cur) [self creditCurrentTrackUpToNow];
     BOOL isNew = NO;
     if (!cur) {
         isNew = YES;
     } else {
         BOOL artistChanged = ![artist isEqualToString:cur.artist];
         BOOL albumChanged = ![album isEqualToString:cur.album];
-        BOOL durationChanged = (duration > 1.0 && cur.duration > 1.0 &&
-                                fabs(duration - cur.duration) > 1.5);
         BOOL titleChanged = ![rawTitle isEqualToString:cur.lastRawTitle];
 
-        if (artistChanged || albumChanged || durationChanged) {
+        // Duration refinements (stream metadata often settles a few seconds
+        // after the first snapshot) must NOT create a fake new track.
+        if (artistChanged || albumChanged) {
             isNew = YES;
         }
         if (!isNew && titleChanged) {
@@ -1214,29 +1264,45 @@ static double LBNow(void) {
         cur.lastElapsed = elapsed;
         cur.lastObservedAt = now;
         cur.lastProgressAt = now;
+        cur.lastRate = rate;
         cur.startedAt = now;
         self.currentTrack = cur;
-        [self appendLog:[NSString stringWithFormat:@"检测到曲目: %@ - %@ | 时长 %.0fs", cur.title, cur.artist, cur.duration] isError:NO];
+        [self appendLog:[NSString stringWithFormat:@"检测到曲目: %@ - %@ | 时长 %.0fs | %@ rate %.2f 进度 %.1fs",
+                         cur.title, cur.artist, cur.duration, [self appStateLabel], rate, elapsed] isError:NO];
     } else {
-        if (cur.duration <= 1.0 && duration > 1.0) {
+        if (duration > 1.0 && fabs(duration - cur.duration) > 0.2) {
+            double oldDuration = cur.duration;
             cur.duration = duration;
-            [self appendLog:[NSString stringWithFormat:@"更新曲目时长: %.0fs", duration] isError:NO];
+            if (oldDuration <= 1.0 || fabs(duration - oldDuration) > 1.5) {
+                [self appendLog:[NSString stringWithFormat:@"更新曲目时长: %.0fs → %.0fs", oldDuration, duration] isError:NO];
+            }
         }
         if (cur.lastRawTitle.length == 0) cur.lastRawTitle = rawTitle;
     }
 
     BOOL ratePlaying = rate > 0.05;
+    UIApplicationState appState = [UIApplication sharedApplication].applicationState;
+    BOOL inBackground = (appState == UIApplicationStateBackground);
 
     if (!cur.confirmed) {
-        if (ratePlaying && elapsed > cur.lastElapsed + 0.03) {
+        BOOL elapsedAdvanced = ratePlaying && elapsed > cur.lastElapsed + 0.03;
+        // In the background Coda can update the title/rate while leaving
+        // elapsed frozen at 0 until the UI returns. A nonzero rate in the
+        // background is enough to know audio is actually playing.
+        BOOL backgroundPlaying = ratePlaying &&
+            (inBackground || (gHasSeenPlayback && appState != UIApplicationStateActive));
+        if (elapsedAdvanced || backgroundPlaying) {
             cur.confirmed = YES;
+            gHasSeenPlayback = YES;
             cur.startedAt = now - MAX(0.0, elapsed);
             cur.lastProgressAt = now;
             cur.lastObservedAt = now;
             cur.lastElapsed = elapsed;
+            cur.lastRate = rate;
             cur.listenedSeconds = 0;
-            [self appendLog:[NSString stringWithFormat:@"▶ 开始播放: %@ - %@ | 时长 %.0fs | 进度 %.1fs",
-                             cur.title, cur.artist, cur.duration, elapsed] isError:NO];
+            NSString *source = (backgroundPlaying && !elapsedAdvanced) ? @"后台判定" : @"进度推进";
+            [self appendLog:[NSString stringWithFormat:@"▶ 开始播放（%@）: %@ - %@ | 时长 %.0fs | 进度 %.1fs",
+                             source, cur.title, cur.artist, cur.duration, elapsed] isError:NO];
             [self sendPlayingNowIfNeededForTrack:cur];
             [self postStateChange];
         } else {
@@ -1244,31 +1310,23 @@ static double LBNow(void) {
             // NowPlaying info left over from a previous session on cold start).
             cur.lastElapsed = elapsed;
             cur.lastObservedAt = now;
+            cur.lastRate = rate;
         }
         return;
     }
 
-    double dt = now - cur.lastObservedAt;
-    if (dt < 0) dt = 0;
-    if (dt > 5.0) {
-        // App was suspended/throttled: if playback progressed use elapsed
-        // delta, otherwise count only a single tick.
-        double elapsedDelta = elapsed - cur.lastElapsed;
-        dt = (elapsedDelta > 0 && elapsedDelta < 3600) ? MIN(elapsedDelta, 600.0) : 1.0;
-    }
-
-    if (ratePlaying) {
-        cur.listenedSeconds += dt;
-    }
+    // The interval since the last observation was already credited above
+    // while the previous rate was playing; just refresh the snapshot.
     cur.lastObservedAt = now;
     cur.lastElapsed = elapsed;
-
+    cur.lastRate = rate;
     [self maybeSubmitCurrentTrack];
 }
 
 - (void)finishCurrentTrackWithReason:(NSString *)reason {
     CodaLBTrackState *cur = self.currentTrack;
     if (!cur) return;
+    [self creditCurrentTrackUpToNow];
     [self maybeSubmitCurrentTrack];
     if (cur.confirmed) {
         [self appendLog:[NSString stringWithFormat:@"结束播放（%@）: %@ - %@ | 已听 %.0fs | 已上报:%@",
