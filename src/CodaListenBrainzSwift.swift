@@ -1969,7 +1969,8 @@ private struct LBTopArtistsCard: View {
         LBCardBox(title: "Top Artists", subtitle: "\(cache.range.englishTitle) · \(cache.topArtists.count) artists") {
             let items = expanded ? cache.topArtists : Array(cache.topArtists.prefix(5))
             VStack(spacing: 10) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { idx, artist in
+                ForEach(items.indices, id: \.self) { idx in
+                    let artist = items[idx]
                     HStack(spacing: 10) {
                         LBArtworkView(source: artist.imageURL, query: artist.name, kind: .artist, corner: 19)
                             .frame(width: 38, height: 38)
@@ -2007,7 +2008,8 @@ private struct LBTopAlbumsCard: View {
         LBCardBox(title: "Top Albums", subtitle: "\(cache.range.englishTitle) · \(cache.topAlbums.count) albums") {
             let items = expanded ? cache.topAlbums : Array(cache.topAlbums.prefix(5))
             VStack(spacing: 10) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { idx, album in
+                ForEach(items.indices, id: \.self) { idx in
+                    let album = items[idx]
                     HStack(spacing: 10) {
                         LBArtworkView(
                             source: album.coverURL,
@@ -2051,7 +2053,8 @@ private struct LBTopTracksCard: View {
         LBCardBox(title: "Top Tracks", subtitle: "\(cache.range.englishTitle) · \(cache.topRecordings.count) tracks") {
             let items = expanded ? cache.topRecordings : Array(cache.topRecordings.prefix(5))
             VStack(spacing: 10) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { idx, track in
+                ForEach(items.indices, id: \.self) { idx in
+                    let track = items[idx]
                     HStack(spacing: 10) {
                         LBArtworkView(
                             source: track.coverURL,
@@ -2215,7 +2218,8 @@ private struct LBArtistActivityCard: View {
                     }
                     .frame(height: 130)
                     HStack(spacing: 10) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
+                        ForEach(items.indices, id: \.self) { i in
+                            let item = items[i]
                             HStack(spacing: 4) {
                                 LBGenreBadge(index: i, size: 7)
                                 Text(item.name).font(.system(size: 9)).foregroundColor(LBV2Theme.secondary).lineLimit(1)
@@ -2365,7 +2369,8 @@ private struct LBArtistEvolutionCard: View {
                     }
                     .frame(height: 150)
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 5) {
-                        ForEach(Array(series.enumerated()), id: \.element.id) { i, s in
+                        ForEach(series.indices, id: \.self) { i in
+                            let s = series[i]
                             HStack(spacing: 5) {
                                 RoundedRectangle(cornerRadius: 2)
                                     .fill(LBV2Theme.palette[i % LBV2Theme.palette.count])
@@ -2428,7 +2433,8 @@ private struct LBGenreActivityCard: View {
                     }
                     .frame(width: 118, height: 118)
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(Array(cache.genreCounts.prefix(5).enumerated()), id: \.element.id) { i, g in
+                        ForEach(Array(cache.genreCounts.prefix(5)).indices, id: \.self) { i in
+                            let g = Array(cache.genreCounts.prefix(5))[i]
                             HStack(spacing: 6) {
                                 LBGenreBadge(index: i, size: 8)
                                 Text(g.genre).font(.system(size: 11, weight: .medium)).foregroundColor(LBV2Theme.primary).lineLimit(1)
@@ -2454,7 +2460,7 @@ private struct LBRecentListensCard: View {
                 Text("暂无最近收听记录").font(.system(size: 11)).foregroundColor(LBV2Theme.secondary).frame(maxWidth: .infinity).padding(.vertical, 14)
             } else {
                 VStack(spacing: 10) {
-                    ForEach(Array(cache.recentListens.prefix(8).enumerated()), id: \.element.id) { _, l in
+                    ForEach(cache.recentListens.prefix(8)) { l in
                         HStack(spacing: 10) {
                             LBArtworkView(
                                 source: nil,
@@ -2491,3 +2497,4 @@ private struct LBRecentListensCard: View {
         return f.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
     }
 }
+
