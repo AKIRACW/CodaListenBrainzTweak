@@ -20,7 +20,7 @@
 
 ## 编译
 
-GitHub Actions（`.github/workflows/build.yml`）使用 `macos-15` + `xcrun -sdk iphoneos clang` 编译 arm64 / 最低 iOS 16.0 的 dylib，产物 `CodaListenBrainz.dylib`。
+GitHub Actions（`.github/workflows/build.yml`）使用 `macos-15` + `xcrun -sdk iphoneos clang` 编译 arm64 / 最低 iOS 16.0 的 dylib，产物 `CodaListenBrainz.dylib`。Actions 只构建并上传 dylib，不打包 IPA；`inject/` 下的注入脚本仅作为可选工具保留。
 
 ## 注入与自签
 
