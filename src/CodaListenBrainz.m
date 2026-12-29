@@ -519,7 +519,11 @@ static double LBNow(void) {
     [super viewDidDisappear:animated];
     [self.refreshTimer invalidate];
     self.refreshTimer = nil;
-    [[NSNotificationCenter defaultCenter] postNotificationName:kLBSettingsClosedNotification object:nil];
+    if (self.navigationController.isBeingDismissed ||
+        self.navigationController.presentingViewController == nil ||
+        self.isMovingFromParentViewController) {
+        [[NSNotificationCenter defaultCenter] postNotificationName:kLBSettingsClosedNotification object:nil];
+    }
 }
 
 - (void)refreshUI {
@@ -665,6 +669,7 @@ static double LBNow(void) {
 @interface CodaLBManager ()
 @property (nonatomic, strong) CodaLBTrackState *currentTrack;
 @property (nonatomic, strong) CodaLBOverlayWindow *overlayWindow;
+@property (nonatomic, weak) UINavigationController *settingsNav;
 @property (nonatomic, copy) NSString *lastError;
 @end
 
@@ -1056,7 +1061,11 @@ static double LBNow(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self openSettings]; });
         return;
     }
-    if (_settingsOpen) return;
+    if (_settingsOpen) {
+        if (self.settingsNav.presentingViewController != nil) return;
+        _settingsOpen = NO;
+        self.settingsNav = nil;
+    }
     UIViewController *top = [self topPresentingViewController];
     if (!top) {
         [self appendLog:@"找不到可用于展示设置页的界面" isError:YES];
@@ -1067,6 +1076,7 @@ static double LBNow(void) {
     CodaLBSettingsViewController *vc = [[CodaLBSettingsViewController alloc] init];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    self.settingsNav = nav;
     [top presentViewController:nav animated:YES completion:nil];
 }
 
@@ -1076,6 +1086,7 @@ static double LBNow(void) {
         return;
     }
     _settingsOpen = NO;
+    self.settingsNav = nil;
     if (self.overlayWindow) {
         self.overlayWindow.hidden = NO;
         [self updateFloatingButtonAppearance];
@@ -1231,7 +1242,6 @@ static double LBNow(void) {
 - (void)sendPlayingNowIfNeededForTrack:(CodaLBTrackState *)track {
     if (!track || !track.confirmed || track.playingNowSent) return;
     if (![self isEnabled] || ![self playingNowEnabled]) return;
-    track.playingNowSent = YES;
     if ([self token].length == 0) {
         if (!track.missingTokenLogged) {
             track.missingTokenLogged = YES;
@@ -1242,6 +1252,7 @@ static double LBNow(void) {
         }
         return;
     }
+    track.playingNowSent = YES;
     NSDictionary *item = [self itemForTrack:track playedNow:YES listenedAt:0];
     NSString *label = [NSString stringWithFormat:@"%@ - %@", track.title, track.artist];
     __weak typeof(self) weakSelf = self;
@@ -1330,14 +1341,14 @@ static double LBNow(void) {
         if (data) {
             json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         }
+        NSDictionary *jsonDict = [json isKindOfClass:[NSDictionary class]] ? (NSDictionary *)json : nil;
         BOOL ok = !error && status >= 200 && status < 300 &&
-                  [json isKindOfClass:[NSDictionary class]] &&
-                  [(NSDictionary *)json[@"valid"] boolValue];
+                  [jsonDict[@"valid"] boolValue];
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) self = weakSelf;
             if (!self) return;
             if (ok) {
-                NSString *userName = LBString(json[@"user_name"]);
+                NSString *userName = LBString(jsonDict[@"user_name"]);
                 if (!userName.length) userName = @"ListenBrainz";
                 NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
                 [d setObject:token forKey:kLBTokenKey];
@@ -1347,6 +1358,10 @@ static double LBNow(void) {
                 [self updateFloatingButtonAppearance];
                 [self postStateChange];
                 [self flushPendingQueue];
+                if (self.currentTrack && self.currentTrack.confirmed) {
+                    [self sendPlayingNowIfNeededForTrack:self.currentTrack];
+                    [self maybeSubmitCurrentTrack];
+                }
                 if (completion) completion(YES, [NSString stringWithFormat:@"已登录 ListenBrainz：%@", userName]);
             } else {
                 NSString *detail;
