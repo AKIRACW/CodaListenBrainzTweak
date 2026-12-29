@@ -17,23 +17,27 @@ jobs:
           xcodebuild -version
           xcrun -sdk iphoneos swiftc --version
 
-      - name: Build dylib (pure Swift, arm64, min iOS 16.0)
+      - name: Build dylib (pure Swift + constructor stub, arm64, min iOS 16.0)
         run: |
           mkdir -p build
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -c src/CodaLBInit.s -o build/CodaLBInit.o
           xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -sdk "$SDK" \
             -swift-version 5 -O -emit-library \
             -module-name CodaListenBrainz \
             -Xlinker -install_name -Xlinker @executable_path/Frameworks/CodaListenBrainz.dylib \
-            -Xlinker -init -Xlinker _CodaLBInit \
             -o CodaListenBrainz.dylib \
+            build/CodaLBInit.o \
             src/CodaListenBrainzManager.swift src/CodaListenBrainzSwift.swift \
             -framework UIKit -framework SwiftUI -framework Foundation \
             -framework MediaPlayer -framework QuartzCore -framework CoreGraphics \
             -framework CryptoKit
           file CodaListenBrainz.dylib
           otool -L CodaListenBrainz.dylib
-          otool -l CodaListenBrainz.dylib | grep -A3 -E 'LC_ID_DYLIB|LC_ROUTINES'
+          echo "--- mod init section ---"
+          otool -s __DATA __mod_init_func CodaListenBrainz.dylib
+          echo "--- CodaLBInit symbol ---"
           nm -gU CodaListenBrainz.dylib | grep -E 'CodaLBInit' || true
 
       - name: Upload dylib artifact
@@ -42,4 +46,3 @@ jobs:
           name: CodaListenBrainz-dylib
           path: CodaListenBrainz.dylib
           retention-days: 30
-

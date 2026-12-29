@@ -18,7 +18,7 @@
   - 滑杆调整上报门槛百分比（1–100%）；
   - 查看当前播放/已听秒数/门槛/最近错误；
   - 查看、复制、清空最近 300 条调试日志（同时写入 `NSLog`，前缀 `[CodaLB]`）。
-- **纯 Swift 重写（v2.0.0）**：管理、NowPlaying 监听、后台播放统计、ListenBrainz API、待重试队列、悬浮球、三指长按与 SwiftUI 页面全部改为 Swift 实现，dylib 不再包含 Objective-C 源码；通过链接器 `-init _CodaLBInit` 在加载时启动。
+- **纯 Swift 重写（v2.0.0）**：管理、NowPlaying 监听、后台播放统计、ListenBrainz API、待重试队列、悬浮球、三指长按与 SwiftUI 页面全部改为 Swift 实现，dylib 不再包含 Objective-C 源码；Swift 无法直接声明 Mach-O 构造器，因此用极小的 `src/CodaLBInit.s` 把 `_CodaLBInit` 指针放进 `__DATA,__mod_init_func`，dylib 加载时自动启动。
 - **不再注入 Coda 菜单（v2.0.0）**：v1.6.0 尝试过运行时 hook 音乐库「更多」菜单，但实测菜单项未出现，v2.0.0 已移除该 hook；入口保持为 **三指长按 0.8 秒**与 **悬浮球**。
 - **深浅色自适应（v1.5.1）**：SwiftUI 设置页、收听洞察统计页、图表与日志页以及液体玻璃悬浮球均改为动态配色，跟随系统浅色/深色外观自动切换。
 - **收听洞察（v2.0.0，按 ListenBrainz 统计页重做）**：在 ListenBrainz 设置页进入「收听数据 → 收听洞察」，支持 **本周 / 本月 / 今年 / 上周 / 上月 / 去年 / 全部** 七个时间范围，默认本月；切换范围立即展示该范围上次缓存，不自动联网。页面使用 SwiftUI 重新实现以下卡片，并跟随系统深浅色：
@@ -36,7 +36,7 @@
 
 ## 编译
 
-GitHub Actions（`.github/workflows/build.yml`）使用 `macos-15` 编译 arm64 / 最低 iOS 16.0 的 dylib，产物 `CodaListenBrainz.dylib`：纯 Swift 源码 `src/CodaListenBrainzManager.swift`（运行时管理器/NowPlaying hook/液体玻璃悬浮球/三指长按）与 `src/CodaListenBrainzSwift.swift`（SwiftUI 设置页/日志/收听洞察）由 `swiftc -emit-library` 一次性编译链接，`-init _CodaLBInit` 作为 dylib 加载入口；链接 UIKit / SwiftUI / Foundation / MediaPlayer / QuartzCore / CoreGraphics / CryptoKit。Actions 只构建并上传 dylib，不打包 IPA；`inject/` 下的注入脚本仅作为可选工具保留。
+GitHub Actions（`.github/workflows/build.yml`）使用 `macos-15` 编译 arm64 / 最低 iOS 16.0 的 dylib，产物 `CodaListenBrainz.dylib`：纯 Swift 源码 `src/CodaListenBrainzManager.swift`（运行时管理器/NowPlaying hook/液体玻璃悬浮球/三指长按）与 `src/CodaListenBrainzSwift.swift`（SwiftUI 设置页/日志/收听洞察）由 `swiftc -emit-library` 一次性编译链接，`src/CodaLBInit.s` 提供 `__DATA,__mod_init_func` 加载入口（无 Objective-C 代码）；链接 UIKit / SwiftUI / Foundation / MediaPlayer / QuartzCore / CoreGraphics / CryptoKit。Actions 只构建并上传 dylib，不打包 IPA；`inject/` 下的注入脚本仅作为可选工具保留。
 
 ## 下载
 
