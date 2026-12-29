@@ -18,6 +18,7 @@
   - 滑杆调整上报门槛百分比（1–100%）；
   - 查看当前播放/已听秒数/门槛/最近错误；
   - 查看、复制、清空最近 300 条调试日志（同时写入 `NSLog`，前缀 `[CodaLB]`）。
+- **音乐库「更多」菜单入口（v1.6.0，免改 Coda 源码）**：通过运行时 hook `UIMenu` / `UIContextMenuConfiguration`，在 91vrvd/Coda 音乐库页右上角「…」更多菜单（我的收藏 / 播放排行 / 网易云播客 / 听歌报告）末尾追加「ListenBrainz 播放上报」，点击直接打开本插件设置页；原有的悬浮球与三指长按入口继续保留。
 - **深浅色自适应（v1.5.1）**：SwiftUI 设置页、收听洞察统计页、图表与日志页以及液体玻璃悬浮球均改为动态配色，跟随系统浅色/深色外观自动切换（页面背景、卡片、文字、描边、图表网格、时间范围胶囊与状态提示都会在深色模式下同步适配）。
 - **收听洞察（v1.5.0）**：在 ListenBrainz 设置页进入「收听数据 → 收听洞察」，支持 **本周 / 本月 / 今年 / 上周 / 上月 / 去年 / 全部** 七个 ListenBrainz 时间范围切换（默认本月，选择会记住）；切范围时立即展示该范围上次缓存，不自动联网。所有统计均基于 **ListenBrainz 全量收听记录**（分页拉取全部历史，不再只取最近 100 条）本地聚合，一次更新同时生成全部时间范围的缓存：
   - 收听时段环形图（早晨/下午/晚间/深夜）+ 2×2 图例 + 选中时段详情（次数、占比、全部累计）；
@@ -32,7 +33,7 @@ GitHub Actions（`.github/workflows/build.yml`）使用 `macos-15` 编译 arm64 
 
 ## 下载
 
-前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases) 下载最新版 `CodaListenBrainz.dylib`（当前 v1.5.1）。
+前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases) 下载最新版 `CodaListenBrainz.dylib`（当前 v1.6.0）。
 
 ## 注入与自签
 

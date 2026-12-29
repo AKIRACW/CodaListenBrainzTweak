@@ -28,7 +28,7 @@
 #import <objc/runtime.h>
 #import <math.h>
 
-static NSString * const kLBVersion = @"1.5.1";
+static NSString * const kLBVersion = @"1.6.0";
 static NSString * const kLBClientName = @"coda-listenbrainz-tweak";
 
 static NSString * const kLBTokenKey = @"CodaLBToken";
@@ -460,6 +460,7 @@ static double LBNow(void) {
 - (void)clearLogs;
 - (void)openSettings;
 - (void)settingsDidClose;
+- (void)noteMenuHookMessage:(NSString *)message;
 @end
 
 #pragma mark - Settings view controller
@@ -1178,6 +1179,13 @@ static double LBNow(void) {
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
     [self appendLog:message isError:YES];
+}
+
+- (void)noteMenuHookMessage:(NSString *)message {
+    if (message.length == 0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self appendLog:message isError:NO];
+    });
 }
 
 - (void)appendLog:(NSString *)message isError:(BOOL)isError {
@@ -2209,6 +2217,211 @@ static const NSInteger kLBSettingsEntryButtonTag = 9202;
 
 @end
 
+#pragma mark - Library "more" menu entry (dylib-only)
+
+static NSString * const kCodaLBMenuEntryTitle = @"ListenBrainz 播放上报";
+static NSString * const kCodaLBMenuEntryIdentifier = @"com.codalistenbrainz.library-menu-entry";
+
+static void CodaLBOpenSettingsFromLibraryMenu(void) {
+    NSLog(@"[CodaLB] library more-menu entry selected");
+    [[CodaLBManager shared] noteMenuHookMessage:@"音乐库更多菜单：点击 ListenBrainz 入口"];
+    // Let the system menu finish dismissing before presenting our sheet.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [[CodaLBManager shared] openSettings];
+    });
+}
+
+static BOOL CodaLBIsKnownLibraryMenuTitle(NSString *title) {
+    if (title.length == 0) return NO;
+    static NSSet<NSString *> *titles;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        titles = [NSSet setWithArray:@[
+            @"我的收藏", @"播放排行", @"网易云播客", @"听歌报告",
+            @"我的最愛", @"播放排名", @"網易雲播客", @"聽歌報告",
+            @"Collections", @"Play Ranking", @"NetEase Podcasts", @"Listening Report"
+        ]];
+    });
+    return [titles containsObject:title];
+}
+
+static NSArray<UIMenuElement *> *CodaLBAugmentMenuChildren(NSArray<UIMenuElement *> *children) {
+    if (![children isKindOfClass:[NSArray class]] || children.count == 0) return children;
+
+    NSUInteger matches = 0;
+    BOOL ownsEntry = NO;
+    for (UIMenuElement *element in children) {
+        NSString *title = [element respondsToSelector:@selector(title)] ? element.title : nil;
+        if ([title isEqualToString:kCodaLBMenuEntryTitle]) ownsEntry = YES;
+        if (CodaLBIsKnownLibraryMenuTitle(title)) matches++;
+        if ([element isKindOfClass:[UIMenu class]]) {
+            for (UIMenuElement *sub in ((UIMenu *)element).children) {
+                NSString *subTitle = [sub respondsToSelector:@selector(title)] ? sub.title : nil;
+                if ([subTitle isEqualToString:kCodaLBMenuEntryTitle]) ownsEntry = YES;
+                if (CodaLBIsKnownLibraryMenuTitle(subTitle)) matches++;
+            }
+        }
+    }
+    if (ownsEntry || matches < 2) return children;
+
+    UIImage *icon = [UIImage systemImageNamed:@"antenna.radiowaves.left.and.right"];
+    UIAction *entry = [UIAction actionWithTitle:kCodaLBMenuEntryTitle
+                                         image:icon
+                                    identifier:kCodaLBMenuEntryIdentifier
+                                       handler:^(__kindof UIAction *action) {
+        CodaLBOpenSettingsFromLibraryMenu();
+    }];
+    NSMutableArray<UIMenuElement *> *updated = [children mutableCopy];
+    [updated addObject:entry];
+    NSLog(@"[CodaLB] library more-menu entry injected (%lu title matches)", (unsigned long)matches);
+    static BOOL loggedInjection = NO;
+    if (!loggedInjection) {
+        loggedInjection = YES;
+        [[CodaLBManager shared] noteMenuHookMessage:
+            [NSString stringWithFormat:@"音乐库更多菜单：已注入 ListenBrainz 入口（匹配 %lu 项）", (unsigned long)matches]];
+    }
+    return [updated copy];
+}
+
+static UIMenu *CodaLBAugmentMenu(UIMenu *menu) {
+    if (![menu isKindOfClass:[UIMenu class]]) return menu;
+    NSArray<UIMenuElement *> *children = menu.children;
+    NSArray<UIMenuElement *> *updated = CodaLBAugmentMenuChildren(children);
+    if (updated == children) return menu;
+    UIMenu *rebuilt = [UIMenu menuWithTitle:(menu.title ?: @"")
+                                      image:menu.image
+                                 identifier:menu.identifier
+                                    options:menu.options
+                                   children:updated];
+    return rebuilt ?: menu;
+}
+
+@interface UIMenu (CodaListenBrainzMenuEntry)
++ (UIMenu *)lb_menuWithTitle:(NSString *)title
+                       image:(nullable UIImage *)image
+                  identifier:(nullable UIMenuIdentifier)identifier
+                     options:(UIMenuOptions)options
+                    children:(NSArray<UIMenuElement *> *)children;
++ (UIMenu *)lb_menuWithChildren:(NSArray<UIMenuElement *> *)children;
+- (instancetype)lb_initWithTitle:(NSString *)title
+                           image:(nullable UIImage *)image
+                      identifier:(nullable UIMenuIdentifier)identifier
+                         options:(UIMenuOptions)options
+                        children:(NSArray<UIMenuElement *> *)children;
+@end
+
+@implementation UIMenu (CodaListenBrainzMenuEntry)
+
++ (UIMenu *)lb_menuWithTitle:(NSString *)title
+                       image:(nullable UIImage *)image
+                  identifier:(nullable UIMenuIdentifier)identifier
+                     options:(UIMenuOptions)options
+                    children:(NSArray<UIMenuElement *> *)children {
+    NSArray<UIMenuElement *> *updated = CodaLBAugmentMenuChildren(children);
+    return [self lb_menuWithTitle:title image:image identifier:identifier options:options children:updated];
+}
+
++ (UIMenu *)lb_menuWithChildren:(NSArray<UIMenuElement *> *)children {
+    NSArray<UIMenuElement *> *updated = CodaLBAugmentMenuChildren(children);
+    return [self lb_menuWithChildren:updated];
+}
+
+- (instancetype)lb_initWithTitle:(NSString *)title
+                           image:(nullable UIImage *)image
+                      identifier:(nullable UIMenuIdentifier)identifier
+                         options:(UIMenuOptions)options
+                        children:(NSArray<UIMenuElement *> *)children {
+    NSArray<UIMenuElement *> *updated = CodaLBAugmentMenuChildren(children);
+    return [self lb_initWithTitle:title image:image identifier:identifier options:options children:updated];
+}
+
+@end
+
+@interface UIContextMenuConfiguration (CodaListenBrainzMenuEntry)
++ (instancetype)lb_configurationWithIdentifier:(nullable id<NSCopying>)identifier
+                               previewProvider:(nullable UIViewController *(^)(void))previewProvider
+                                actionProvider:(nullable UIMenu *(^)(NSArray<UIMenuElement *> *))actionProvider;
+@end
+
+@implementation UIContextMenuConfiguration (CodaListenBrainzMenuEntry)
+
++ (instancetype)lb_configurationWithIdentifier:(nullable id<NSCopying>)identifier
+                               previewProvider:(nullable UIViewController *(^)(void))previewProvider
+                                actionProvider:(nullable UIMenu *(^)(NSArray<UIMenuElement *> *))actionProvider {
+    if (!actionProvider) {
+        return [self lb_configurationWithIdentifier:identifier
+                                    previewProvider:previewProvider
+                                     actionProvider:nil];
+    }
+    UIMenu *(^wrapped)(NSArray<UIMenuElement *> *) = ^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+        UIMenu *menu = actionProvider(suggested);
+        return CodaLBAugmentMenu(menu);
+    };
+    return [self lb_configurationWithIdentifier:identifier
+                                previewProvider:previewProvider
+                                 actionProvider:wrapped];
+}
+
+@end
+
+@interface UIButton (CodaListenBrainzMenuEntry)
+- (void)lb_setMenu:(nullable UIMenu *)menu;
+@end
+
+@implementation UIButton (CodaListenBrainzMenuEntry)
+
+- (void)lb_setMenu:(nullable UIMenu *)menu {
+    UIMenu *updated = menu ? CodaLBAugmentMenu(menu) : nil;
+    [self lb_setMenu:updated];
+}
+
+@end
+
+static void CodaLBSwizzleClassMethod(Class cls, SEL originalSel, SEL swizzledSel) {
+    Method original = cls ? class_getClassMethod(cls, originalSel) : NULL;
+    Method swizzled = cls ? class_getClassMethod(cls, swizzledSel) : NULL;
+    if (original && swizzled) method_exchangeImplementations(original, swizzled);
+}
+
+static void CodaLBSwizzleInstanceMethod(Class cls, SEL originalSel, SEL swizzledSel) {
+    Method original = cls ? class_getInstanceMethod(cls, originalSel) : NULL;
+    Method swizzled = cls ? class_getInstanceMethod(cls, swizzledSel) : NULL;
+    if (original && swizzled) method_exchangeImplementations(original, swizzled);
+}
+
+static void CodaLBInstallLibraryMenuEntryHooks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class menuClass = NSClassFromString(@"UIMenu");
+        if (menuClass) {
+            CodaLBSwizzleClassMethod(menuClass,
+                                     @selector(menuWithTitle:image:identifier:options:children:),
+                                     @selector(lb_menuWithTitle:image:identifier:options:children:));
+            CodaLBSwizzleClassMethod(menuClass,
+                                     @selector(menuWithChildren:),
+                                     @selector(lb_menuWithChildren:));
+            CodaLBSwizzleInstanceMethod(menuClass,
+                                        @selector(initWithTitle:image:identifier:options:children:),
+                                        @selector(lb_initWithTitle:image:identifier:options:children:));
+        }
+        Class configClass = NSClassFromString(@"UIContextMenuConfiguration");
+        if (configClass) {
+            CodaLBSwizzleClassMethod(configClass,
+                                     @selector(configurationWithIdentifier:previewProvider:actionProvider:),
+                                     @selector(lb_configurationWithIdentifier:previewProvider:actionProvider:));
+        }
+        Class buttonClass = NSClassFromString(@"UIButton");
+        if (buttonClass) {
+            CodaLBSwizzleInstanceMethod(buttonClass,
+                                        @selector(setMenu:),
+                                        @selector(lb_setMenu:));
+        }
+        NSLog(@"[CodaLB] library menu hooks installed (UIMenu=%p, config=%p, button=%p)",
+              menuClass, configClass, buttonClass);
+    });
+}
+
 #pragma mark - Swizzle + constructor
 
 static void CodaLBSetNowPlayingInfo(id self, SEL _cmd, NSDictionary *info) {
@@ -2244,6 +2457,7 @@ __attribute__((constructor)) static void CodaLBInit(void) {
             return;
         }
         CodaLBInstallNowPlayingSwizzle();
+        CodaLBInstallLibraryMenuEntryHooks();
         dispatch_async(dispatch_get_main_queue(), ^{
             [[CodaLBManager shared] start];
         });

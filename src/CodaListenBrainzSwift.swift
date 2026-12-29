@@ -453,7 +453,7 @@ private struct CodaLBRootView: View {
 
     private var footerSection: some View {
         Section {
-            Text("CodaListenBrainz v1.5.1 · 三指长按任意位置进入设置")
+            Text("CodaListenBrainz v1.6.0 · 音乐库更多菜单 / 三指长按任意位置进入设置")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity, alignment: .center)
@@ -880,7 +880,7 @@ private final class CodaLBStatsStore: ObservableObject {
     private static func requestHeaders(token: String) -> [String: String] {
         var headers: [String: String] = [
             "Accept": "application/json",
-            "User-Agent": "CodaListenBrainzTweak/1.5.1"
+            "User-Agent": "CodaListenBrainzTweak/1.6.0"
         ]
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
