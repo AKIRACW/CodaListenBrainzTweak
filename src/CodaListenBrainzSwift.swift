@@ -374,7 +374,7 @@ private struct CodaLBRootView: View {
 
     private var footerSection: some View {
         Section {
-            Text("CodaListenBrainz v1.4.0 · 三指长按任意位置进入设置")
+            Text("CodaListenBrainz v1.5.0 · 三指长按任意位置进入设置")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity, alignment: .center)
@@ -450,6 +450,150 @@ private struct CodaLBLogsView: View {
 
 // MARK: - Stats models
 
+private enum LBTimeRange: String, CaseIterable, Identifiable {
+    case thisWeek = "this_week"
+    case thisMonth = "this_month"
+    case thisYear = "this_year"
+    case lastWeek = "last_week"
+    case lastMonth = "last_month"
+    case lastYear = "last_year"
+    case allTime = "all_time"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .thisWeek: return "本周"
+        case .thisMonth: return "本月"
+        case .thisYear: return "今年"
+        case .lastWeek: return "上周"
+        case .lastMonth: return "上月"
+        case .lastYear: return "去年"
+        case .allTime: return "全部"
+        }
+    }
+
+    var compareTitle: String {
+        switch self {
+        case .thisWeek: return "较上周"
+        case .thisMonth: return "较上月"
+        case .thisYear: return "较去年"
+        case .lastWeek: return "较前一周"
+        case .lastMonth: return "较前一月"
+        case .lastYear: return "较前一年"
+        case .allTime: return "全部历史"
+        }
+    }
+
+    private static func mondayStart(of date: Date, calendar: Calendar) -> Date {
+        let day = calendar.startOfDay(for: date)
+        let weekday = calendar.component(.weekday, from: day) // 1 = Sunday ... 7 = Saturday
+        let daysSinceMonday = (weekday + 5) % 7
+        return calendar.date(byAdding: .day, value: -daysSinceMonday, to: day) ?? day
+    }
+
+    func bounds(now: Date) -> (start: Date?, end: Date?) {
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.year, .month], from: now)
+        let year = comps.year ?? 2026
+        let monthStart = cal.date(from: DateComponents(year: year, month: comps.month ?? 1, day: 1))
+            ?? cal.startOfDay(for: now)
+        let nextMonthStart = cal.date(byAdding: .month, value: 1, to: monthStart) ?? monthStart
+        let yearStart = cal.date(from: DateComponents(year: year, month: 1, day: 1))
+            ?? cal.startOfDay(for: now)
+        let nextYearStart = cal.date(byAdding: .year, value: 1, to: yearStart) ?? yearStart
+
+        switch self {
+        case .thisWeek:
+            let start = Self.mondayStart(of: now, calendar: cal)
+            return (start, cal.date(byAdding: .day, value: 7, to: start))
+        case .thisMonth:
+            return (monthStart, nextMonthStart)
+        case .thisYear:
+            return (yearStart, nextYearStart)
+        case .lastWeek:
+            let start = Self.mondayStart(of: now, calendar: cal)
+            return (cal.date(byAdding: .day, value: -7, to: start), start)
+        case .lastMonth:
+            let start = cal.date(byAdding: .month, value: -1, to: monthStart) ?? monthStart
+            return (start, monthStart)
+        case .lastYear:
+            let start = cal.date(byAdding: .year, value: -1, to: yearStart) ?? yearStart
+            return (start, yearStart)
+        case .allTime:
+            return (nil, nil)
+        }
+    }
+
+    func previousBounds(now: Date) -> (start: Date, end: Date)? {
+        let cal = Calendar.current
+        guard let current = bounds(now: now), let start = current.start, let end = current.end else {
+            return nil
+        }
+        switch self {
+        case .thisWeek:
+            return (
+                cal.date(byAdding: .day, value: -7, to: start) ?? start,
+                cal.date(byAdding: .day, value: -7, to: end) ?? end
+            )
+        case .thisMonth:
+            return (
+                cal.date(byAdding: .month, value: -1, to: start) ?? start,
+                cal.date(byAdding: .month, value: -1, to: end) ?? end
+            )
+        case .thisYear:
+            return (
+                cal.date(byAdding: .year, value: -1, to: start) ?? start,
+                cal.date(byAdding: .year, value: -1, to: end) ?? end
+            )
+        case .lastWeek:
+            return (cal.date(byAdding: .day, value: -7, to: start) ?? start, start)
+        case .lastMonth:
+            return (cal.date(byAdding: .month, value: -1, to: start) ?? start, start)
+        case .lastYear:
+            return (cal.date(byAdding: .year, value: -1, to: start) ?? start, start)
+        case .allTime:
+            return nil
+        }
+    }
+
+    func subtitle(now: Date) -> String {
+        let cal = Calendar.current
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M/d"
+        guard let current = bounds(now: now), let start = current.start, let end = current.end else {
+            return "全部历史"
+        }
+        let isCurrentPeriod = (self == .thisWeek || self == .thisMonth || self == .thisYear)
+        let lastDate = isCurrentPeriod ? now : end.addingTimeInterval(-1.0)
+        let displayEnd = max(start, lastDate)
+        return "\(f.string(from: start)) – \(f.string(from: displayEnd))"
+    }
+}
+
+private enum LBChartUnit: String, Codable {
+    case day
+    case month
+    case year
+
+    var unitName: String {
+        switch self {
+        case .day: return "日"
+        case .month: return "月"
+        case .year: return "年"
+        }
+    }
+
+    var averageLabel: String {
+        switch self {
+        case .day: return "日均"
+        case .month: return "月均"
+        case .year: return "年均"
+        }
+    }
+}
+
 private struct LBArtist: Codable, Identifiable, Hashable {
     let name: String
     let count: Int
@@ -481,31 +625,49 @@ private struct LBListen: Codable, Identifiable, Hashable {
 
 private struct LBStatsCache: Codable {
     var username: String
+    var range: String
+    var rangeTitle: String
+    var rangeSubtitle: String
     var fetchedAt: Date
     var totalListens: Int
+    var allTimeTotal: Int
+    var previousTotal: Int?
     var topArtists: [LBArtist]
     var topRecordings: [LBTrack]
     var dailyActivity: [LBDay]
+    var hourlyCounts: [Int]
     var recentListens: [LBListen]
-    var officialArtists: Bool
-    var officialRecordings: Bool
-    var officialActivity: Bool
+    var chartUnit: String
+    var trendTitle: String
+    var trendSubtitle: String
+    var averageDivisor: Int
+    var isComplete: Bool
+
+    var effectiveChartUnit: LBChartUnit {
+        LBChartUnit(rawValue: chartUnit) ?? .day
+    }
 
     var sourceLabel: String {
-        if officialArtists || officialRecordings || officialActivity {
-            return "ListenBrainz 官方统计"
-        }
-        return "最近收听记录估算"
+        isComplete ? "ListenBrainz 全量记录" : "ListenBrainz 部分记录"
     }
 }
 
 private enum LBStatsError: LocalizedError {
     case badResponse(Int)
+    case incompleteHistory
 
     var errorDescription: String? {
         switch self {
         case .badResponse(let code):
-            return "HTTP \(code)"
+            if code == 429 {
+                return "ListenBrainz 请求过于频繁（HTTP 429），请稍后再试。"
+            }
+            if code == 0 {
+                return "无法生成 ListenBrainz 请求地址。"
+            }
+            return "ListenBrainz 返回异常（HTTP \(code)）。"
+        case .incompleteHistory:
+            return "未能获取完整的 ListenBrainz 收听记录。"
         }
     }
 }
@@ -515,10 +677,15 @@ private enum LBStatsError: LocalizedError {
 @MainActor
 private final class CodaLBStatsStore: ObservableObject {
     @Published var cache: LBStatsCache?
+    @Published var selectedRange: LBTimeRange
     @Published var isRefreshing: Bool = false
     @Published var errorMessage: String?
 
+    private static let rangeDefaultsKey = "CodaLBStatsRange"
+
     init() {
+        let saved = UserDefaults.standard.string(forKey: Self.rangeDefaultsKey) ?? ""
+        selectedRange = LBTimeRange(rawValue: saved) ?? .thisMonth
         loadCache()
     }
 
@@ -536,10 +703,10 @@ private final class CodaLBStatsStore: ObservableObject {
         return base.appendingPathComponent("CodaListenBrainz", isDirectory: true)
     }
 
-    private func cacheURL(for user: String) -> URL {
+    private func cacheURL(for user: String, range: LBTimeRange) -> URL {
         let safe = user.replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
-        return cacheDirectory.appendingPathComponent("stats-\(safe).json")
+        return cacheDirectory.appendingPathComponent("stats-v2-\(safe)-\(range.rawValue).json")
     }
 
     func loadCache() {
@@ -548,24 +715,32 @@ private final class CodaLBStatsStore: ObservableObject {
             cache = nil
             return
         }
-        let url = cacheURL(for: user)
+        let url = cacheURL(for: user, range: selectedRange)
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(LBStatsCache.self, from: data),
-              decoded.username == user else {
+              decoded.username == user,
+              decoded.range == selectedRange.rawValue else {
             cache = nil
             return
         }
         cache = decoded
     }
 
-    private func saveCache(_ value: LBStatsCache) {
+    func selectRange(_ range: LBTimeRange) {
+        guard range != selectedRange else { return }
+        selectedRange = range
+        UserDefaults.standard.set(range.rawValue, forKey: Self.rangeDefaultsKey)
+        errorMessage = nil
+        loadCache()
+    }
+
+    private func writeCache(_ value: LBStatsCache) {
         do {
             try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(value)
-            try data.write(to: cacheURL(for: value.username), options: .atomic)
-            cache = value
+            try data.write(to: cacheURL(for: value.username, range: LBTimeRange(rawValue: value.range) ?? .thisMonth), options: .atomic)
         } catch {
-            cache = value
+            // Cache write failures are non-fatal; the freshly fetched result is still shown.
         }
     }
 
@@ -586,56 +761,43 @@ private final class CodaLBStatsStore: ObservableObject {
         defer { isRefreshing = false }
 
         let headers = Self.requestHeaders(token: LBManager.token)
-        async let listensA = Self.loadListens(user: user, headers: headers)
-        async let countA = Self.loadListenCount(user: user, headers: headers)
-        async let artistsA = Self.loadArtists(user: user, headers: headers)
-        async let recordingsA = Self.loadRecordings(user: user, headers: headers)
-        async let activityA = Self.loadActivity(user: user, headers: headers)
+        do {
+            async let countTask = Self.fetchListenCountOptional(user: user, headers: headers)
+            let fetched = try await Self.fetchAllListens(user: user, headers: headers)
+            let reportedCount = await countTask
+            let now = Date()
+            let totalAll = max(reportedCount ?? 0, fetched.listens.count)
 
-        let listens = await listensA
-        let countOpt = await countA
-        let artistsOpt = await artistsA
-        let recordingsOpt = await recordingsA
-        let activityOpt = await activityA
-
-        if listens.isEmpty && countOpt == nil && artistsOpt == nil &&
-            recordingsOpt == nil && activityOpt == nil {
-            errorMessage = "更新失败：无法连接 ListenBrainz，请检查网络或 Token 后重试。"
-            return
+            var built: [LBTimeRange: LBStatsCache] = [:]
+            for range in LBTimeRange.allCases {
+                let value = Self.buildCache(
+                    range: range,
+                    username: user,
+                    allListens: fetched.listens,
+                    now: now,
+                    allTimeTotal: totalAll,
+                    isComplete: fetched.complete
+                )
+                built[range] = value
+                writeCache(value)
+            }
+            cache = built[selectedRange]
+        } catch {
+            errorMessage = "更新失败：\(error.localizedDescription)"
         }
-
-        let officialArtists = (artistsOpt?.isEmpty == false)
-        let officialRecordings = (recordingsOpt?.isEmpty == false)
-        let officialActivity = (activityOpt?.isEmpty == false)
-
-        let topArtists = officialArtists ? artistsOpt! : Self.computeArtists(from: listens)
-        let topRecordings = officialRecordings ? recordingsOpt! : Self.computeTracks(from: listens)
-        let daily = officialActivity
-            ? Self.normalizeDays(activityOpt!)
-            : Self.computeRecentDays(from: listens, days: 14)
-        let total = countOpt ?? max(listens.count, topArtists.reduce(0) { $0 + $1.count })
-
-        let value = LBStatsCache(
-            username: user,
-            fetchedAt: Date(),
-            totalListens: total,
-            topArtists: Array(topArtists.prefix(10)),
-            topRecordings: Array(topRecordings.prefix(10)),
-            dailyActivity: Array(daily.suffix(31)),
-            recentListens: listens,
-            officialArtists: officialArtists,
-            officialRecordings: officialRecordings,
-            officialActivity: officialActivity
-        )
-        saveCache(value)
     }
 
     // MARK: Networking
 
+    private struct FetchResult {
+        let listens: [LBListen]
+        let complete: Bool
+    }
+
     private static func requestHeaders(token: String) -> [String: String] {
         var headers: [String: String] = [
             "Accept": "application/json",
-            "User-Agent": "CodaListenBrainzTweak/1.4.0"
+            "User-Agent": "CodaListenBrainzTweak/1.5.0"
         ]
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
@@ -651,7 +813,7 @@ private final class CodaLBStatsStore: ObservableObject {
     private static func request(_ url: URL, headers: [String: String]) async throws -> (Int, Data) {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
-        req.timeoutInterval = 20.0
+        req.timeoutInterval = 30.0
         headers.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -662,151 +824,107 @@ private final class CodaLBStatsStore: ObservableObject {
         (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
-    private static func loadListens(user: String, headers: [String: String]) async -> [LBListen] {
-        do { return try await fetchListens(user: user, headers: headers) } catch { return [] }
-    }
-
-    private static func loadListenCount(user: String, headers: [String: String]) async -> Int? {
-        do { return try await fetchListenCount(user: user, headers: headers) } catch { return nil }
-    }
-
-    private static func loadArtists(user: String, headers: [String: String]) async -> [LBArtist]? {
-        do { return try await fetchArtists(user: user, headers: headers) } catch { return nil }
-    }
-
-    private static func loadRecordings(user: String, headers: [String: String]) async -> [LBTrack]? {
-        do { return try await fetchRecordings(user: user, headers: headers) } catch { return nil }
-    }
-
-    private static func loadActivity(user: String, headers: [String: String]) async -> [LBDay]? {
-        do { return try await fetchActivity(user: user, headers: headers) } catch { return nil }
-    }
-
-    private static func fetchListens(user: String, headers: [String: String]) async throws -> [LBListen] {
-        guard let url = URL(string: "https://api.listenbrainz.org/1/user/\(encodedUser(user))/listens?count=100") else {
-            throw LBStatsError.badResponse(0)
-        }
-        let (status, data) = try await request(url, headers: headers)
-        guard status == 200, let root = jsonDict(data),
-              let payload = root["payload"] as? [String: Any],
-              let raw = payload["listens"] as? [[String: Any]] else {
-            throw LBStatsError.badResponse(status)
-        }
-        var result: [LBListen] = []
-        for item in raw {
-            guard let ts = (item["listened_at"] as? NSNumber)?.doubleValue, ts > 0 else { continue }
-            guard let meta = item["track_metadata"] as? [String: Any] else { continue }
-            let track = (meta["track_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let artist = (meta["artist_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if track.isEmpty && artist.isEmpty { continue }
-            let releaseRaw = (meta["release_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let release = (releaseRaw?.isEmpty == false) ? releaseRaw : nil
-            result.append(LBListen(
-                listenedAt: Date(timeIntervalSince1970: ts),
-                artist: artist.isEmpty ? "未知歌手" : artist,
-                track: track.isEmpty ? "未知歌曲" : track,
-                release: release
-            ))
-        }
-        result.sort { $0.listenedAt > $1.listenedAt }
-        return result
-    }
-
-    private static func fetchListenCount(user: String, headers: [String: String]) async throws -> Int {
+    private static func fetchListenCountOptional(user: String, headers: [String: String]) async -> Int? {
         guard let url = URL(string: "https://api.listenbrainz.org/1/user/\(encodedUser(user))/listen-count") else {
-            throw LBStatsError.badResponse(0)
+            return nil
         }
-        let (status, data) = try await request(url, headers: headers)
+        guard let result = try? await request(url, headers: headers) else { return nil }
+        let (status, data) = result
         guard status == 200, let root = jsonDict(data),
               let payload = root["payload"] as? [String: Any],
               let count = (payload["count"] as? NSNumber)?.intValue else {
-            throw LBStatsError.badResponse(status)
+            return nil
         }
         return count
     }
 
-    private static func fetchArtists(user: String, headers: [String: String]) async throws -> [LBArtist]? {
-        guard let url = URL(string: "https://api.listenbrainz.org/1/stats/user/\(encodedUser(user))/artists?range=all_time&count=10") else {
-            return nil
-        }
-        let (status, data) = try await request(url, headers: headers)
-        if status == 204 || status == 404 { return nil }
-        guard status == 200, let root = jsonDict(data),
-              let payload = root["payload"] as? [String: Any],
-              let raw = payload["artists"] as? [[String: Any]] else {
-            throw LBStatsError.badResponse(status)
-        }
-        var list: [LBArtist] = []
-        for item in raw {
-            let name = (item["artist_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let count = (item["listen_count"] as? NSNumber)?.intValue ?? 0
-            if !name.isEmpty && count > 0 {
-                list.append(LBArtist(name: name, count: count))
+    /// Fetches the complete ListenBrainz listen history page by page so every
+    /// time range is computed from all records instead of only the latest 100.
+    private static func fetchAllListens(user: String, headers: [String: String]) async throws -> FetchResult {
+        var all: [LBListen] = []
+        var seen = Set<String>()
+        var maxTs: Double?
+        let pageSize = 100
+        let maxPages = 100
+        var page = 0
+        var hitCap = true
+
+        while page < maxPages {
+            guard var comps = URLComponents(string: "https://api.listenbrainz.org/1/user/\(encodedUser(user))/listens") else {
+                throw LBStatsError.badResponse(0)
             }
-        }
-        return list.isEmpty ? nil : list
-    }
-
-    private static func fetchRecordings(user: String, headers: [String: String]) async throws -> [LBTrack]? {
-        guard let url = URL(string: "https://api.listenbrainz.org/1/stats/user/\(encodedUser(user))/recordings?range=all_time&count=10") else {
-            return nil
-        }
-        let (status, data) = try await request(url, headers: headers)
-        if status == 204 || status == 404 { return nil }
-        guard status == 200, let root = jsonDict(data),
-              let payload = root["payload"] as? [String: Any],
-              let raw = payload["recordings"] as? [[String: Any]] else {
-            throw LBStatsError.badResponse(status)
-        }
-        var list: [LBTrack] = []
-        for item in raw {
-            let track = (item["track_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let artist = (item["artist_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let releaseRaw = (item["release_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let count = (item["listen_count"] as? NSNumber)?.intValue ?? 0
-            if !track.isEmpty && count > 0 {
-                list.append(LBTrack(
-                    track: track,
-                    artist: artist.isEmpty ? "未知歌手" : artist,
-                    release: (releaseRaw?.isEmpty == false) ? releaseRaw : nil,
-                    count: count
-                ))
+            var query = [URLQueryItem(name: "count", value: "\(pageSize)")]
+            if let maxTs = maxTs {
+                query.append(URLQueryItem(name: "max_ts", value: String(Int64(maxTs))))
             }
+            comps.queryItems = query
+            guard let url = comps.url else { throw LBStatsError.badResponse(0) }
+
+            let (status, data) = try await request(url, headers: headers)
+            guard status == 200, let root = jsonDict(data),
+                  let payload = root["payload"] as? [String: Any],
+                  let raw = payload["listens"] as? [[String: Any]] else {
+                throw LBStatsError.badResponse(status)
+            }
+
+            var oldest: Double?
+            for item in raw {
+                guard let ts = (item["listened_at"] as? NSNumber)?.doubleValue, ts > 0 else { continue }
+                guard let meta = item["track_metadata"] as? [String: Any] else { continue }
+                let track = (meta["track_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let artist = (meta["artist_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if track.isEmpty && artist.isEmpty { continue }
+                let releaseRaw = (meta["release_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let release = (releaseRaw?.isEmpty == false) ? releaseRaw : nil
+                let key = "\(Int64(ts))|\(track.lowercased())|\(artist.lowercased())"
+                if seen.insert(key).inserted {
+                    all.append(LBListen(
+                        listenedAt: Date(timeIntervalSince1970: ts),
+                        artist: artist.isEmpty ? "未知歌手" : artist,
+                        track: track.isEmpty ? "未知歌曲" : track,
+                        release: release
+                    ))
+                }
+                if oldest == nil || ts < oldest! {
+                    oldest = ts
+                }
+            }
+
+            page += 1
+            if raw.count < pageSize {
+                hitCap = false
+                break
+            }
+            guard let oldestTs = oldest, oldestTs > 0 else {
+                hitCap = false
+                break
+            }
+            let nextMax = floor(oldestTs) - 1.0
+            if let previousMax = maxTs, nextMax >= previousMax {
+                hitCap = false
+                break
+            }
+            maxTs = nextMax
         }
-        return list.isEmpty ? nil : list
+
+        all.sort { $0.listenedAt > $1.listenedAt }
+        return FetchResult(listens: all, complete: !hitCap)
     }
 
-    private static func fetchActivity(user: String, headers: [String: String]) async throws -> [LBDay]? {
-        guard let url = URL(string: "https://api.listenbrainz.org/1/stats/user/\(encodedUser(user))/listening-activity?range=month") else {
-            return nil
-        }
-        let (status, data) = try await request(url, headers: headers)
-        if status == 204 || status == 404 { return nil }
-        guard status == 200, let root = jsonDict(data),
-              let payload = root["payload"] as? [String: Any],
-              let raw = payload["listening_activity"] as? [[String: Any]] else {
-            throw LBStatsError.badResponse(status)
-        }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "M/d"
-        var list: [LBDay] = []
-        for item in raw {
-            guard let ts = (item["from_ts"] as? NSNumber)?.doubleValue, ts > 0 else { continue }
-            let count = (item["listen_count"] as? NSNumber)?.intValue ?? 0
-            let date = Date(timeIntervalSince1970: ts)
-            list.append(LBDay(date: date, label: f.string(from: date), count: count))
-        }
-        list.sort { $0.date < $1.date }
-        return list.isEmpty ? nil : list
-    }
+    // MARK: Aggregation over complete data
 
-    // MARK: Local fallbacks
+    private static func filterListens(_ listens: [LBListen], start: Date?, end: Date?) -> [LBListen] {
+        listens.filter { item in
+            if let start = start, item.listenedAt < start { return false }
+            if let end = end, item.listenedAt >= end { return false }
+            return true
+        }
+    }
 
     private static func computeArtists(from listens: [LBListen]) -> [LBArtist] {
         var counts: [String: Int] = [:]
-        for l in listens {
-            counts[l.artist, default: 0] += 1
+        for item in listens {
+            counts[item.artist, default: 0] += 1
         }
         return counts.map { LBArtist(name: $0.key, count: $0.value) }
             .sorted { $0.count == $1.count ? $0.name < $1.name : $0.count > $1.count }
@@ -820,39 +938,158 @@ private final class CodaLBStatsStore: ObservableObject {
             var count: Int
         }
         var map: [String: Acc] = [:]
-        for l in listens {
-            let key = "\(l.track)|\(l.artist)"
+        for item in listens {
+            let key = "\(item.track)|\(item.artist)"
             if var acc = map[key] {
                 acc.count += 1
                 map[key] = acc
             } else {
-                map[key] = Acc(track: l.track, artist: l.artist, release: l.release, count: 1)
+                map[key] = Acc(track: item.track, artist: item.artist, release: item.release, count: 1)
             }
         }
-        return map.values.map { LBTrack(track: $0.track, artist: $0.artist, release: $0.release, count: $0.count) }
-            .sorted { $0.count == $1.count ? $0.track < $1.track : $0.count > $1.count }
+        return map.values.map {
+            LBTrack(track: $0.track, artist: $0.artist, release: $0.release, count: $0.count)
+        }.sorted { $0.count == $1.count ? $0.track < $1.track : $0.count > $1.count }
     }
 
-    private static func computeRecentDays(from listens: [LBListen], days: Int) -> [LBDay] {
+    private static func buildCache(
+        range: LBTimeRange,
+        username: String,
+        allListens: [LBListen],
+        now: Date,
+        allTimeTotal: Int,
+        isComplete: Bool
+    ) -> LBStatsCache {
         let cal = Calendar.current
-        let today = cal.startOfDay(for: Date())
+        let bounds = range.bounds(now: now)
+        let rangeListens = filterListens(allListens, start: bounds.start, end: bounds.end)
+
+        var hours = Array(repeating: 0, count: 24)
+        for item in rangeListens {
+            let hour = cal.component(.hour, from: item.listenedAt)
+            if hour >= 0 && hour < 24 {
+                hours[hour] += 1
+            }
+        }
+
+        let buckets = buildBuckets(range: range, rangeListens: rangeListens, allListens: allListens, now: now)
+        var previous: Int?
+        if let prevBounds = range.previousBounds(now: now) {
+            previous = filterListens(allListens, start: prevBounds.start, end: prevBounds.end).count
+        }
+        let recent = Array(rangeListens.sorted { $0.listenedAt > $1.listenedAt }.prefix(30))
+
+        return LBStatsCache(
+            username: username,
+            range: range.rawValue,
+            rangeTitle: range.title,
+            rangeSubtitle: range.subtitle(now: now),
+            fetchedAt: now,
+            totalListens: rangeListens.count,
+            allTimeTotal: allTimeTotal,
+            previousTotal: previous,
+            topArtists: Array(computeArtists(from: rangeListens).prefix(10)),
+            topRecordings: Array(computeTracks(from: rangeListens).prefix(10)),
+            dailyActivity: buckets.days,
+            hourlyCounts: hours,
+            recentListens: recent,
+            chartUnit: buckets.unit.rawValue,
+            trendTitle: buckets.title,
+            trendSubtitle: buckets.subtitle,
+            averageDivisor: buckets.averageDivisor,
+            isComplete: isComplete
+        )
+    }
+
+    private static func buildBuckets(
+        range: LBTimeRange,
+        rangeListens: [LBListen],
+        allListens: [LBListen],
+        now: Date
+    ) -> (days: [LBDay], unit: LBChartUnit, title: String, subtitle: String, averageDivisor: Int) {
+        let cal = Calendar.current
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
         f.dateFormat = "M/d"
-        var result: [LBDay] = []
-        for offset in 0..<days {
-            guard let date = cal.date(byAdding: .day, value: -(days - 1 - offset), to: today) else { continue }
-            let start = cal.startOfDay(for: date)
-            let end = cal.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86400)
-            let count = listens.filter { $0.listenedAt >= start && $0.listenedAt < end }.count
-            result.append(LBDay(date: date, label: f.string(from: date), count: count))
-        }
-        return result
-    }
 
-    private static func normalizeDays(_ days: [LBDay]) -> [LBDay] {
-        let sorted = days.sorted { $0.date < $1.date }
-        return Array(sorted.suffix(31))
+        func dayBucket(start: Date, label: String) -> LBDay {
+            let dayStart = cal.startOfDay(for: start)
+            let end = cal.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86400)
+            let count = rangeListens.filter { $0.listenedAt >= dayStart && $0.listenedAt < end }.count
+            return LBDay(date: dayStart, label: label, count: count)
+        }
+
+        func monthBucket(start: Date, label: String) -> LBDay {
+            let monthStart = cal.date(from: cal.dateComponents([.year, .month], from: start)) ?? start
+            let end = cal.date(byAdding: .month, value: 1, to: monthStart) ?? monthStart.addingTimeInterval(86400 * 30)
+            let count = rangeListens.filter { $0.listenedAt >= monthStart && $0.listenedAt < end }.count
+            return LBDay(date: monthStart, label: label, count: count)
+        }
+
+        func yearBucket(start: Date, label: String) -> LBDay {
+            let yearStart = cal.date(from: DateComponents(year: cal.component(.year, from: start), month: 1, day: 1)) ?? start
+            let end = cal.date(byAdding: .year, value: 1, to: yearStart) ?? yearStart.addingTimeInterval(86400 * 365)
+            let count = allListens.filter { $0.listenedAt >= yearStart && $0.listenedAt < end }.count
+            return LBDay(date: yearStart, label: label, count: count)
+        }
+
+        switch range {
+        case .thisWeek, .lastWeek:
+            let start = range.bounds(now: now).start ?? cal.startOfDay(for: now)
+            var days: [LBDay] = []
+            for offset in 0..<7 {
+                let date = cal.date(byAdding: .day, value: offset, to: start) ?? start
+                days.append(dayBucket(start: date, label: f.string(from: date)))
+            }
+            let title = range == .thisWeek ? "本周收听趋势" : "上周收听趋势"
+            let subtitle = "\(range.subtitle(now: now)) · 每日收听次数"
+            var divisor = 7
+            if range == .thisWeek {
+                let elapsed = (cal.dateComponents([.day], from: cal.startOfDay(for: start), to: cal.startOfDay(for: now)).day ?? 0) + 1
+                divisor = max(1, min(7, elapsed))
+            }
+            return (days, .day, title, subtitle, divisor)
+
+        case .thisMonth, .lastMonth:
+            let start = range.bounds(now: now).start ?? cal.startOfDay(for: now)
+            let dayCount = cal.range(of: .day, in: .month, for: start)?.count ?? 30
+            var days: [LBDay] = []
+            for offset in 0..<dayCount {
+                let date = cal.date(byAdding: .day, value: offset, to: start) ?? start
+                days.append(dayBucket(start: date, label: f.string(from: date)))
+            }
+            let year = cal.component(.year, from: start)
+            let month = cal.component(.month, from: start)
+            let title = "\(year) 年 \(month) 月收听趋势"
+            let subtitle = "\(range.subtitle(now: now)) · 每日收听次数"
+            let divisor = range == .thisMonth ? max(1, cal.component(.day, from: now)) : dayCount
+            return (days, .day, title, subtitle, divisor)
+
+        case .thisYear, .lastYear:
+            let start = range.bounds(now: now).start ?? cal.startOfDay(for: now)
+            var months: [LBDay] = []
+            for offset in 0..<12 {
+                let date = cal.date(byAdding: .month, value: offset, to: start) ?? start
+                months.append(monthBucket(start: date, label: "\(offset + 1)月"))
+            }
+            let year = cal.component(.year, from: start)
+            let divisor = range == .thisYear ? max(1, cal.component(.month, from: now)) : 12
+            return (months, .month, "\(year) 年收听趋势", "\(range.subtitle(now: now)) · 每月收听次数", divisor)
+
+        case .allTime:
+            let currentYear = cal.component(.year, from: now)
+            let years = allListens.map { cal.component(.year, from: $0.listenedAt) }
+            let minYear = min(years.min() ?? currentYear, currentYear)
+            let maxYear = max(years.max() ?? currentYear, currentYear)
+            var buckets: [LBDay] = []
+            for year in minYear...maxYear {
+                let start = cal.date(from: DateComponents(year: year, month: 1, day: 1))
+                    ?? cal.startOfDay(for: now)
+                buckets.append(yearBucket(start: start, label: "\(year)"))
+            }
+            let subtitle = "全部历史 · 每年收听次数"
+            return (buckets, .year, "全部时间收听趋势", subtitle, max(1, buckets.count))
+        }
     }
 }
 
@@ -873,6 +1110,7 @@ private struct CodaLBStatsView: View {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 14) {
                     pageHeader
+                    rangeSelector
 
                     if let error = store.errorMessage {
                         errorBanner(error)
@@ -880,7 +1118,10 @@ private struct CodaLBStatsView: View {
 
                     if let cache = store.cache {
                         cacheHeader(cache)
-                        if cache.recentListens.isEmpty && cache.topArtists.isEmpty && cache.totalListens == 0 {
+                        if !cache.isComplete {
+                            warningBanner("收听记录超过 10000 条，当前仅统计了已获取的 \(cache.allTimeTotal) 条，未完整覆盖全部历史。")
+                        }
+                        if cache.totalListens == 0 {
                             noDataCard(cache)
                         } else {
                             TimeInsightCard(cache: cache)
@@ -894,7 +1135,7 @@ private struct CodaLBStatsView: View {
                         emptyCard
                     }
 
-                    Text("数据来自 ListenBrainz · 仅手动更新，默认展示本地缓存")
+                    Text("数据来自 ListenBrainz 全量收听记录 · 默认展示本地缓存，点击右上角更新")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
@@ -930,13 +1171,44 @@ private struct CodaLBStatsView: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
             if let cache = store.cache {
-                Text("缓存更新于 \(lbShortDate(cache.fetchedAt))")
+                Text("\(cache.rangeTitle) · 缓存更新于 \(lbShortDate(cache.fetchedAt))")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 4)
+    }
+
+    private var rangeSelector: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(LBTimeRange.allCases) { range in
+                    let selected = range == store.selectedRange
+                    Button {
+                        store.selectRange(range)
+                    } label: {
+                        Text(range.title)
+                            .font(.footnote.weight(selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? Color.white : lbRGB(0x2B3140))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(
+                                Capsule().fill(selected ? lbRGB(0x4B3FA8) : Color.white.opacity(0.88))
+                            )
+                            .overlay(
+                                Capsule().stroke(
+                                    selected ? Color.clear : lbRGB(0xD5DAE5),
+                                    lineWidth: 1.0
+                                )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 2)
+            .padding(.vertical, 2)
+        }
     }
 
     private func cacheHeader(_ cache: LBStatsCache) -> some View {
@@ -947,7 +1219,7 @@ private struct CodaLBStatsView: View {
                 .font(.caption.weight(.semibold))
             Text("·")
                 .foregroundStyle(.tertiary)
-            Text(cache.sourceLabel)
+            Text("\(cache.rangeTitle) · 全量 \(lbFormatCount(cache.allTimeTotal)) 条")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -985,6 +1257,23 @@ private struct CodaLBStatsView: View {
         )
     }
 
+    private func warningBanner(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .foregroundStyle(lbRGB(0xB26B00))
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(lbRGB(0x7A5200))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(lbRGB(0xFFF3D9))
+        )
+    }
+
     private var emptyCard: some View {
         VStack(spacing: 14) {
             ZStack {
@@ -995,10 +1284,10 @@ private struct CodaLBStatsView: View {
                     .font(.system(size: 26, weight: .semibold))
                     .foregroundStyle(lbRGB(0x3F78D8))
             }
-            Text("暂无缓存数据")
+            Text("暂无「\(store.selectedRange.title)」缓存数据")
                 .font(.headline)
             Text(store.hasToken
-                 ? "点击右上角更新按钮，手动获取 ListenBrainz 收听统计。"
+                 ? "点击右上角更新按钮，拉取 ListenBrainz 全量收听记录并生成全部时间范围的统计。"
                  : "请先返回设置校验 ListenBrainz Token，再点击更新获取数据。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -1037,9 +1326,9 @@ private struct CodaLBStatsView: View {
             Image(systemName: "music.note.list")
                 .font(.system(size: 28))
                 .foregroundStyle(lbRGB(0x3F78D8))
-            Text("暂无收听记录")
+            Text("「\(cache.rangeTitle)」暂无收听记录")
                 .font(.headline)
-            Text("累计收听 \(cache.totalListens) 次，当前缓存里还没有最近收听明细。")
+            Text("所选时间范围内没有 ListenBrainz 收听记录，当前缓存为 0 次。可以切换到其他时间范围，或点击右上角更新。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -1056,7 +1345,7 @@ private struct CodaLBStatsView: View {
     private func artistRankingCard(_ cache: LBStatsCache) -> some View {
         LBRankingCard(
             title: "最常听的歌手",
-            subtitle: cache.sourceLabel,
+            subtitle: "\(cache.rangeTitle) · \(cache.totalListens) 次",
             rows: cache.topArtists.prefix(5).enumerated().map { idx, artist in
                 LBRankRow(rank: idx + 1, title: artist.name, subtitle: nil, count: artist.count)
             }
@@ -1066,7 +1355,7 @@ private struct CodaLBStatsView: View {
     private func trackRankingCard(_ cache: LBStatsCache) -> some View {
         LBRankingCard(
             title: "最常听的歌曲",
-            subtitle: cache.sourceLabel,
+            subtitle: "\(cache.rangeTitle) · \(cache.totalListens) 次",
             rows: cache.topRecordings.prefix(5).enumerated().map { idx, track in
                 LBRankRow(rank: idx + 1, title: track.track, subtitle: track.artist, count: track.count)
             }
@@ -1074,7 +1363,7 @@ private struct CodaLBStatsView: View {
     }
 
     private func recentListensCard(_ cache: LBStatsCache) -> some View {
-        RecentListensCard(listens: Array(cache.recentListens.prefix(8)))
+        RecentListensCard(listens: Array(cache.recentListens.prefix(8)), rangeTitle: cache.rangeTitle)
     }
 }
 
@@ -1091,19 +1380,18 @@ private struct LBTimeSlot: Identifiable {
 
     var percent: Int { Int((share * 100.0).rounded()) }
 
-    static func make(from listens: [LBListen]) -> [LBTimeSlot] {
+    static func make(hourCounts: [Int]) -> [LBTimeSlot] {
         var counts = [0, 0, 0, 0]
-        let cal = Calendar.current
-        for l in listens {
-            let hour = cal.component(.hour, from: l.listenedAt)
+        for hour in 0..<24 {
+            let value = hour < hourCounts.count ? hourCounts[hour] : 0
             let idx: Int
             if hour < 6 { idx = 3 }
             else if hour < 12 { idx = 0 }
             else if hour < 18 { idx = 1 }
             else { idx = 2 }
-            counts[idx] += 1
+            counts[idx] += value
         }
-        let total = listens.count
+        let total = counts.reduce(0, +)
         let defs: [(String, String, String, Int)] = [
             ("早晨", "06–12 点", "sunrise.fill", 0x4C7DF0),
             ("下午", "12–18 点", "sun.max.fill", 0x39B56A),
@@ -1129,7 +1417,7 @@ private struct TimeInsightCard: View {
     @State private var selectedID: Int = 0
     @State private var didChooseInitial: Bool = false
 
-    private var slots: [LBTimeSlot] { LBTimeSlot.make(from: cache.recentListens) }
+    private var slots: [LBTimeSlot] { LBTimeSlot.make(hourCounts: cache.hourlyCounts) }
     private var selectedSlot: LBTimeSlot {
         slots.first(where: { $0.id == selectedID }) ?? slots[0]
     }
@@ -1160,6 +1448,9 @@ private struct TimeInsightCard: View {
         .onChange(of: cache.fetchedAt) { _ in
             selectedID = topSlot.id
         }
+        .onChange(of: cache.range) { _ in
+            selectedID = topSlot.id
+        }
     }
 
     private var header: some View {
@@ -1168,12 +1459,12 @@ private struct TimeInsightCard: View {
                 Text("你习惯在什么时候听歌")
                     .font(.title3.weight(.heavy))
                     .foregroundStyle(lbRGB(0x151A24))
-                Text("结合最近 \(cache.recentListens.count) 次收听 · 按本地时段归类")
+                Text("\(cache.rangeTitle) · 共 \(cache.totalListens) 次全量收听记录 · 按本地时段归类")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 6)
-            Text("最近记录")
+            Text(cache.rangeTitle)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(lbRGB(0x2D8B57))
                 .padding(.horizontal, 9)
@@ -1188,7 +1479,7 @@ private struct TimeInsightCard: View {
                 .stroke(lbRGB(0xEDF0F6), lineWidth: 22)
                 .frame(width: 176, height: 176)
 
-            if !cache.recentListens.isEmpty {
+            if cache.totalListens > 0 {
                 let gap = 0.006
                 ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
                     let start = slots.prefix(index).reduce(0.0) { $0 + $1.share }
@@ -1206,14 +1497,7 @@ private struct TimeInsightCard: View {
             }
 
             VStack(spacing: 3) {
-                if cache.recentListens.isEmpty {
-                    Text("—")
-                        .font(.system(size: 38, weight: .heavy, design: .rounded))
-                        .foregroundStyle(lbRGB(0x151A24))
-                    Text("暂无记录")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                } else {
+                if cache.totalListens > 0 {
                     Text("\(selectedSlot.percent)%")
                         .font(.system(size: 38, weight: .heavy, design: .rounded))
                         .foregroundStyle(lbRGB(0x151A24))
@@ -1224,6 +1508,13 @@ private struct TimeInsightCard: View {
                     Text("\(selectedSlot.count) 次收听")
                         .font(.caption)
                         .foregroundStyle(selectedSlot.color)
+                } else {
+                    Text("—")
+                        .font(.system(size: 38, weight: .heavy, design: .rounded))
+                        .foregroundStyle(lbRGB(0x151A24))
+                    Text("暂无记录")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -1306,7 +1597,7 @@ private struct TimeInsightCard: View {
             HStack(spacing: 8) {
                 metricBox(label: "收听次数", value: "\(slot.count)", unit: "次")
                 metricBox(label: "时段占比", value: "\(slot.percent)", unit: "%")
-                metricBox(label: "累计收听", value: lbFormatCount(cache.totalListens), unit: "次")
+                metricBox(label: "全部累计", value: lbFormatCount(cache.allTimeTotal), unit: "次")
             }
 
             Text(insightText(slot: slot, topArtist: topArtist))
@@ -1317,7 +1608,7 @@ private struct TimeInsightCard: View {
             Divider()
                 .overlay(lbRGB(0xE7EAF0))
 
-            Text("仅依据 ListenBrainz 最近 \(cache.recentListens.count) 次收听记录按本地时间统计，不代表全部历史。")
+            Text("依据「\(cache.rangeTitle)」内全部 \(cache.totalListens) 次 ListenBrainz 收听记录按本地时间统计。")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
@@ -1375,7 +1666,7 @@ private struct TimeInsightCard: View {
             Image(systemName: "checkmark.seal.fill")
                 .foregroundStyle(lbRGB(0x2FA35B))
                 .font(.subheadline)
-            Text("「\(top.name)」是你最活跃的收听时段，共 \(top.count) 次，占最近记录的 \(top.percent)%。")
+            Text("「\(top.name)」是你\(cache.rangeTitle)最活跃的收听时段，共 \(top.count) 次，占 \(top.percent)%。")
                 .font(.caption)
                 .foregroundStyle(lbRGB(0x2F6B47))
                 .fixedSize(horizontal: false, vertical: true)
@@ -1394,7 +1685,7 @@ private struct TimeInsightCard: View {
 private struct ListenerTagCard: View {
     let cache: LBStatsCache
 
-    private var slots: [LBTimeSlot] { LBTimeSlot.make(from: cache.recentListens) }
+    private var slots: [LBTimeSlot] { LBTimeSlot.make(hourCounts: cache.hourlyCounts) }
     private var topSlot: LBTimeSlot {
         slots.max(by: { $0.count < $1.count }) ?? slots[0]
     }
@@ -1410,13 +1701,13 @@ private struct ListenerTagCard: View {
         }
     }
     private var personaSubtitle: String {
-        "ListenBrainz · \(topSlot.name)偏好"
+        "ListenBrainz · \(cache.rangeTitle) · \(topSlot.name)偏好"
     }
     private var personaDescription: String {
-        if cache.recentListens.isEmpty {
+        if cache.totalListens == 0 {
             return "还没有足够的收听记录，更新后会自动生成你的收听标签。"
         }
-        return "你最常在\(topSlot.name)听歌，最近 \(cache.recentListens.count) 次记录里 \(topSlot.name)占 \(topSlot.percent)%；\(topArtist) 是你最常听的歌手。"
+        return "你最常在\(topSlot.name)听歌，\(cache.rangeTitle)共 \(cache.totalListens) 次收听，\(topSlot.name)占 \(topSlot.percent)%；\(topArtist) 是你最常听的歌手。"
     }
     private var radarValues: [CGFloat] {
         let maxCount = max(1, slots.map { $0.count }.max() ?? 1)
@@ -1432,7 +1723,7 @@ private struct ListenerTagCard: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(Capsule().fill(lbRGB(0xF0F2F7)))
-                Text("近 \(min(cache.recentListens.count, 100)) 次")
+                Text("\(cache.rangeTitle) · \(cache.totalListens) 次")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1457,8 +1748,8 @@ private struct ListenerTagCard: View {
                             tagChip("# \(topArtist)", minScale: 0.55)
                         }
                         HStack(spacing: 6) {
-                            tagChip("# 累计 \(lbFormatCount(cache.totalListens)) 次")
-                            tagChip("# 听歌时段")
+                            tagChip("# \(cache.rangeTitle) \(cache.totalListens) 次")
+                            tagChip("# 全部累计 \(lbFormatCount(cache.allTimeTotal)) 次", minScale: 0.55)
                         }
                     }
                     .padding(.top, 2)
@@ -1587,65 +1878,51 @@ private struct RadarChartView: View {
 private struct TrendCard: View {
     let cache: LBStatsCache
 
-    private var days: [LBDay] {
-        Array(cache.dailyActivity.suffix(14))
-    }
-
-    private var current7: Int {
-        days.suffix(7).reduce(0) { $0 + $1.count }
-    }
-
-    private var previous7: Int {
-        let prefix = days.dropLast(min(7, days.count))
-        return prefix.suffix(7).reduce(0) { $0 + $1.count }
-    }
+    private var unit: LBChartUnit { cache.effectiveChartUnit }
+    private var total: Int { cache.totalListens }
+    private var previous: Int? { cache.previousTotal }
 
     private var deltaText: String {
-        guard !days.isEmpty else { return "—" }
-        if previous7 == 0 {
-            return current7 > 0 ? "新增 \(current7) 次" : "持平"
+        guard let prev = previous else { return "全部历史" }
+        if prev == 0 {
+            return total > 0 ? "新增 \(total) 次" : "持平"
         }
-        let pct = Double(current7 - previous7) / Double(previous7) * 100.0
+        let pct = Double(total - prev) / Double(prev) * 100.0
         let sign = pct >= 0 ? "+" : ""
         return "\(sign)\(Int(pct.rounded()))%"
     }
 
-    private var rangeText: String {
-        guard days.count >= 2 else { return "暂无趋势数据" }
-        let prev = Array(days.dropLast(min(7, days.count))).suffix(7)
-        let cur = Array(days.suffix(7))
-        if prev.isEmpty || cur.isEmpty { return "共 \(days.count) 天" }
-        return "\(prev.first?.label ?? "")–\(prev.last?.label ?? "") → \(cur.first?.label ?? "")–\(cur.last?.label ?? "")"
+    private var deltaColor: Color {
+        guard let prev = previous else { return .secondary }
+        return total >= prev ? lbRGB(0x2D9C55) : lbRGB(0xC04D4D)
     }
 
-    private var averageDaily: Double {
-        guard !days.isEmpty else { return 0 }
-        let total = days.reduce(0) { $0 + $1.count }
-        return Double(total) / Double(days.count)
+    private var compareText: String {
+        if let prev = previous {
+            return "\(cache.compareTitle) \(prev) 次 → \(cache.rangeTitle) \(total) 次"
+        }
+        return "\(cache.rangeTitle)累计 \(total) 次"
     }
 
-    private var yearText: String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "yyyy"
-        return f.string(from: cache.fetchedAt)
+    private var average: Double {
+        Double(total) / Double(max(1, cache.averageDivisor))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("\(yearText) 年收听趋势")
+                Text(cache.trendTitle)
                     .font(.title3.weight(.heavy))
                     .foregroundStyle(lbRGB(0x151A24))
-                Text("近 \(days.count) 天每日收听次数 · 默认展示缓存")
+                Text(cache.trendSubtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             HStack(spacing: 9) {
-                statTile(label: "近 7 天", value: "\(current7)", unit: "次", color: lbRGB(0x2D9C55))
-                statTile(label: "日均", value: String(format: "%.1f", averageDaily), unit: "次", color: lbRGB(0x3F78D8))
-                statTile(label: "累计", value: lbFormatCount(cache.totalListens), unit: "次", color: lbRGB(0x151A24))
+                statTile(label: cache.rangeTitle, value: "\(total)", unit: "次", color: lbRGB(0x2D9C55))
+                statTile(label: unit.averageLabel, value: String(format: "%.1f", average), unit: "次", color: lbRGB(0x3F78D8))
+                statTile(label: "全部累计", value: lbFormatCount(cache.allTimeTotal), unit: "次", color: lbRGB(0x151A24))
             }
 
             VStack(spacing: 8) {
@@ -1654,23 +1931,23 @@ private struct TrendCard: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(lbRGB(0x1C2430))
                     Spacer()
-                    Text(rangeText)
+                    Text(compareText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 HStack(alignment: .firstTextBaseline) {
-                    Text("7 天收听变化")
+                    Text("\(cache.rangeTitle)收听变化")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
                     Text(deltaText)
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(current7 >= previous7 ? lbRGB(0x2D9C55) : lbRGB(0xC04D4D))
+                        .foregroundStyle(deltaColor)
                         .monospacedDigit()
                 }
             }
 
-            DailyTrendChart(days: days)
+            DailyTrendChart(days: cache.dailyActivity)
                 .frame(height: 188)
                 .padding(.horizontal, 8)
                 .padding(.top, 8)
@@ -1685,7 +1962,7 @@ private struct TrendCard: View {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(lbRGB(0x2D9C55))
                         .frame(width: 8, height: 8)
-                    Text("每日收听（次）")
+                    Text("每\(unit.unitName)收听（次）")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -1693,16 +1970,14 @@ private struct TrendCard: View {
                     Capsule()
                         .fill(lbRGB(0x3F78D8))
                         .frame(width: 12, height: 2)
-                    Text("3 日均值")
+                    Text("3 期均值")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if cache.officialActivity {
-                    Text("官方 activity")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
+                Text(cache.isComplete ? "全量记录" : "部分记录")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
         }
         .padding(18)
@@ -1776,7 +2051,8 @@ private struct DailyTrendChart: View {
 
             let count = days.count
             let slot = plotW / CGFloat(max(count, 1))
-            let barW = min(12.0, max(4.0, slot * 0.46))
+            let barW = min(12.0, max(2.5, slot * 0.50))
+            let labelStride = max(1, Int(ceil(Double(count) / 6.0)))
             var points: [CGPoint] = []
 
             for (i, day) in days.enumerated() {
@@ -1790,10 +2066,10 @@ private struct DailyTrendChart: View {
                 )
                 let isLast = (i == count - 1)
                 let fill = isLast ? lbRGB(0x2D9C55) : lbRGB(0xCDD4DF)
-                context.fill(Path(roundedRect: rect, cornerRadius: 3.5), with: .color(fill))
+                context.fill(Path(roundedRect: rect, cornerRadius: 3.0), with: .color(fill))
                 points.append(CGPoint(x: cx, y: top + plotH - height))
 
-                if i % 3 == 0 || isLast {
+                if i % labelStride == 0 || isLast {
                     let label = Text(day.label)
                         .font(.system(size: 8))
                         .foregroundColor(lbRGB(0x7E8796))
@@ -1801,7 +2077,7 @@ private struct DailyTrendChart: View {
                 }
             }
 
-            // 3-day moving average line.
+            // 3-period moving average line.
             if count >= 2 {
                 var maValues: [Double] = []
                 for i in 0..<count {
@@ -1922,11 +2198,12 @@ private struct LBRankingCard: View {
 
 private struct RecentListensCard: View {
     let listens: [LBListen]
+    let rangeTitle: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("最近收听")
+                Text("最近收听 · \(rangeTitle)")
                     .font(.headline.weight(.bold))
                     .foregroundStyle(lbRGB(0x151A24))
                 Spacer()

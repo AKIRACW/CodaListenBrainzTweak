@@ -28,7 +28,7 @@
 #import <objc/runtime.h>
 #import <math.h>
 
-static NSString * const kLBVersion = @"1.4.0";
+static NSString * const kLBVersion = @"1.5.0";
 static NSString * const kLBClientName = @"coda-listenbrainz-tweak";
 
 static NSString * const kLBTokenKey = @"CodaLBToken";
@@ -108,36 +108,19 @@ static double LBNow(void) {
 
 #pragma mark - Floating button / overlay window
 
-@interface CodaLBFloatingButton : UIButton <UIGestureRecognizerDelegate>
-@property (nonatomic, copy) void (^onTap)(void);
-@property (nonatomic, copy) void (^onMoved)(CGPoint center);
-@property (nonatomic, strong) UIPanGestureRecognizer *pan;
-@property (nonatomic) CGPoint dragStartCenter;
+@interface CodaLBGlassIconView : UIView
 @property (nonatomic, strong) UIColor *statusColor;
 @end
 
-@implementation CodaLBFloatingButton
+@implementation CodaLBGlassIconView
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor whiteColor];
-        self.statusColor = [UIColor colorWithWhite:0.55 alpha:1.0];
-        self.layer.cornerRadius = 21.0;
-        self.layer.shadowColor = [UIColor blackColor].CGColor;
-        self.layer.shadowOpacity = 0.28;
-        self.layer.shadowRadius = 6.0;
-        self.layer.shadowOffset = CGSizeMake(0, 2);
-        self.accessibilityLabel = @"ListenBrainz";
-        self.accessibilityHint = @"打开 ListenBrainz 播放上报设置";
-        self.accessibilityTraits = UIAccessibilityTraitButton;
-        [self addTarget:self action:@selector(handleTap) forControlEvents:UIControlEventTouchUpInside];
-
-        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
-        pan.delegate = self;
-        pan.cancelsTouchesInView = YES;
-        [self addGestureRecognizer:pan];
-        self.pan = pan;
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.userInteractionEnabled = NO;
+        self.contentMode = UIViewContentModeRedraw;
     }
     return self;
 }
@@ -148,7 +131,6 @@ static double LBNow(void) {
 }
 
 - (void)drawRect:(CGRect)rect {
-    [super drawRect:rect];
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
 
@@ -164,10 +146,7 @@ static double LBNow(void) {
     CGFloat sy = iconH / 30.0;
 
     CGContextSaveGState(ctx);
-    // Clip to the circle so the mark never leaks outside the pill.
-    UIBezierPath *clip = [UIBezierPath bezierPathWithOvalInRect:self.bounds];
-    [clip addClip];
-
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0, 1.0), 2.5, [UIColor colorWithWhite:1.0 alpha:0.55].CGColor);
     UIBezierPath *left = [UIBezierPath bezierPath];
     [left moveToPoint:CGPointMake(ox + 13.0 * sx, oy + 1.0 * sy)];
     [left addLineToPoint:CGPointMake(ox + 1.0 * sx, oy + 8.0 * sy)];
@@ -189,14 +168,200 @@ static double LBNow(void) {
 
     // Small status dot at the bottom-right: gray = not configured,
     // pink = configured, red = last request failed.
-    CGFloat dotSize = 9.0;
-    CGRect dotRect = CGRectMake(w - 17.5, h - 17.5, dotSize, dotSize);
+    CGFloat dotSize = 9.5;
+    CGRect dotRect = CGRectMake(w - 18.0, h - 18.0, dotSize, dotSize);
+    CGContextSaveGState(ctx);
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0, 1.0), 2.0, [UIColor colorWithWhite:0.0 alpha:0.25].CGColor);
     UIBezierPath *dot = [UIBezierPath bezierPathWithOvalInRect:dotRect];
     [[UIColor whiteColor] setFill];
     [dot fill];
-    UIBezierPath *inner = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(dotRect, 1.5, 1.5)];
+    CGContextRestoreGState(ctx);
+    UIBezierPath *inner = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(dotRect, 1.6, 1.6)];
     [(self.statusColor ?: [UIColor grayColor]) setFill];
     [inner fill];
+}
+
+@end
+
+@interface CodaLBGlassSheenView : UIView
+@end
+
+@implementation CodaLBGlassSheenView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.userInteractionEnabled = NO;
+        self.contentMode = UIViewContentModeRedraw;
+    }
+    return self;
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    if (w <= 0 || h <= 0) return;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+
+    // Subtle outer edge so the glass button stays legible on white backgrounds.
+    UIBezierPath *edge = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(self.bounds, 0.5, 0.5)];
+    [[UIColor colorWithWhite:0.0 alpha:0.10] setStroke];
+    edge.lineWidth = 1.0;
+    [edge stroke];
+
+    // Iridescent specular rim: bright at top-left and bottom-right.
+    CGContextSaveGState(ctx);
+    UIBezierPath *rimPath = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(self.bounds, 1.25, 1.25)];
+    CGContextAddPath(ctx, rimPath.CGPath);
+    CGContextSetLineWidth(ctx, 1.5);
+    CGContextReplacePathWithStrokedPath(ctx);
+    CGContextClip(ctx);
+    NSArray *rimColors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.96].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.20].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.70].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.12].CGColor
+    ];
+    CGGradientRef rimGrad = CGGradientCreateWithColors(space, (__bridge CFArrayRef)rimColors, NULL);
+    if (rimGrad) {
+        CGContextDrawLinearGradient(ctx, rimGrad, CGPointMake(0, 0), CGPointMake(w, h),
+                                    kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
+        CGGradientRelease(rimGrad);
+    }
+    CGContextRestoreGState(ctx);
+
+    // Top-left liquid highlight.
+    CGContextSaveGState(ctx);
+    UIBezierPath *glossClip = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(w * 0.15, h * 0.075, w * 0.70, h * 0.36)];
+    [glossClip addClip];
+    NSArray *glossColors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.62].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor
+    ];
+    CGGradientRef glossGrad = CGGradientCreateWithColors(space, (__bridge CFArrayRef)glossColors, NULL);
+    if (glossGrad) {
+        CGContextDrawLinearGradient(ctx, glossGrad,
+                                    CGPointMake(w * 0.5, h * 0.06),
+                                    CGPointMake(w * 0.5, h * 0.48), 0);
+        CGGradientRelease(glossGrad);
+    }
+    CGContextRestoreGState(ctx);
+
+    // Bottom refraction crescent.
+    CGContextSaveGState(ctx);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.36].CGColor);
+    CGContextSetLineWidth(ctx, 1.1);
+    CGContextAddArc(ctx, w / 2.0, h / 2.0, w / 2.0 - 3.0, M_PI * 0.22, M_PI * 0.78, 0);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+
+    CGColorSpaceRelease(space);
+}
+
+@end
+
+@interface CodaLBFloatingButton : UIButton <UIGestureRecognizerDelegate>
+@property (nonatomic, copy) void (^onTap)(void);
+@property (nonatomic, copy) void (^onMoved)(CGPoint center);
+@property (nonatomic, strong) UIPanGestureRecognizer *pan;
+@property (nonatomic) CGPoint dragStartCenter;
+@property (nonatomic, strong) UIColor *statusColor;
+@property (nonatomic, strong) UIVisualEffectView *glassView;
+@property (nonatomic, strong) CodaLBGlassSheenView *sheenView;
+@property (nonatomic, strong) CodaLBGlassIconView *iconView;
+@end
+
+@implementation CodaLBFloatingButton
+
++ (UIVisualEffect *)liquidGlassEffect {
+    static UIVisualEffect *effect;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class glassClass = NSClassFromString(@"UIGlassEffect");
+        if (glassClass) {
+            @try {
+                id obj = [[glassClass alloc] init];
+                if ([obj isKindOfClass:[UIVisualEffect class]]) {
+                    if ([obj respondsToSelector:@selector(setInteractive:)]) {
+                        [obj setValue:@YES forKey:@"interactive"];
+                    }
+                    effect = (UIVisualEffect *)obj;
+                }
+            } @catch (__unused NSException *exception) {
+                effect = nil;
+            }
+        }
+        if (!effect) {
+            effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+        }
+    });
+    return effect;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        _statusColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+        self.layer.shadowColor = [UIColor blackColor].CGColor;
+        self.layer.shadowOpacity = 0.24;
+        self.layer.shadowRadius = 9.0;
+        self.layer.shadowOffset = CGSizeMake(0, 4);
+        self.clipsToBounds = NO;
+        self.accessibilityLabel = @"ListenBrainz";
+        self.accessibilityHint = @"打开 ListenBrainz 播放上报设置";
+        self.accessibilityTraits = UIAccessibilityTraitButton;
+        [self addTarget:self action:@selector(handleTap) forControlEvents:UIControlEventTouchUpInside];
+
+        UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:[[self class] liquidGlassEffect]];
+        glass.userInteractionEnabled = NO;
+        glass.clipsToBounds = YES;
+        glass.layer.cornerCurve = kCACornerCurveCircular;
+        UIView *tint = [[UIView alloc] initWithFrame:glass.contentView.bounds];
+        tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        tint.backgroundColor = [UIColor colorWithRed:0.82 green:0.88 blue:1.0 alpha:0.08];
+        tint.userInteractionEnabled = NO;
+        [glass.contentView addSubview:tint];
+        [self addSubview:glass];
+        self.glassView = glass;
+
+        CodaLBGlassSheenView *sheen = [[CodaLBGlassSheenView alloc] initWithFrame:self.bounds];
+        [self addSubview:sheen];
+        self.sheenView = sheen;
+
+        CodaLBGlassIconView *icon = [[CodaLBGlassIconView alloc] initWithFrame:self.bounds];
+        icon.statusColor = _statusColor;
+        [self addSubview:icon];
+        self.iconView = icon;
+
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+        pan.delegate = self;
+        pan.cancelsTouchesInView = YES;
+        [self addGestureRecognizer:pan];
+        self.pan = pan;
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect bounds = self.bounds;
+    self.glassView.frame = bounds;
+    self.sheenView.frame = bounds;
+    self.iconView.frame = bounds;
+    CGFloat radius = bounds.size.width / 2.0;
+    self.glassView.layer.cornerRadius = radius;
+    self.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:bounds].CGPath;
+}
+
+- (void)setStatusColor:(UIColor *)statusColor {
+    _statusColor = statusColor;
+    self.iconView.statusColor = statusColor;
 }
 
 - (void)handleTap {
@@ -1168,13 +1333,13 @@ static double LBNow(void) {
     root.view.frame = win.bounds;
     root.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
-    CodaLBFloatingButton *btn = [[CodaLBFloatingButton alloc] initWithFrame:CGRectMake(0, 0, 42, 42)];
+    CodaLBFloatingButton *btn = [[CodaLBFloatingButton alloc] initWithFrame:CGRectMake(0, 0, 46, 46)];
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     CGPoint center;
     if ([d objectForKey:kLBPillCenterXKey] && [d objectForKey:kLBPillCenterYKey]) {
         center = CGPointMake([d doubleForKey:kLBPillCenterXKey], [d doubleForKey:kLBPillCenterYKey]);
     } else {
-        center = CGPointMake(bounds.size.width - 27.0, bounds.size.height * 0.38);
+        center = CGPointMake(bounds.size.width - 31.0, bounds.size.height * 0.38);
     }
     center = [self clampedPillCenter:center inBounds:bounds];
     btn.center = center;
@@ -1195,7 +1360,7 @@ static double LBNow(void) {
 
 - (CGPoint)clampedPillCenter:(CGPoint)c inBounds:(CGRect)b {
     CGFloat margin = 8.0;
-    CGFloat half = 21.0;
+    CGFloat half = 23.0;
     c.x = MAX(margin + half, MIN(b.size.width - margin - half, c.x));
     c.y = MAX(margin + half + 24.0, MIN(b.size.height - margin - half - 20.0, c.y));
     return c;
@@ -1223,7 +1388,7 @@ static double LBNow(void) {
     CGRect b = self.overlayWindow.bounds;
     CGPoint clamped = [self clampedPillCenter:center inBounds:b];
     // Snap to nearest horizontal edge for a tidy resting spot.
-    CGFloat margin = 8.0 + 21.0;
+    CGFloat margin = 8.0 + 23.0;
     CGFloat mid = b.size.width / 2.0;
     clamped.x = (clamped.x < mid) ? margin : (b.size.width - margin);
     [UIView animateWithDuration:0.2 animations:^{
