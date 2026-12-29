@@ -1,0 +1,1570 @@
+//
+//  CodaListenBrainz.m
+//  ListenBrainz scrobbling dylib for official Coda (iOS, arm64, min iOS 16).
+//
+//  Injection is the same mechanism as meizijiu-18/CodaTweak: a self-signed
+//  dylib placed in Payload/CodaIOS.app/Frameworks and loaded via
+//  LC_LOAD_DYLIB. It does NOT depend on the Coda JS plugin system.
+//
+//  How it works:
+//    - Swizzles -[MPNowPlayingInfoCenter setNowPlayingInfo:] and also polls
+//      [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo once a second.
+//      This sees every source Coda plays (NetEase, QQ, Qishui, ...), because
+//      Coda itself feeds its current track to the system Now Playing center.
+//    - Caches the real song title from the metadata write, so lyric-line
+//      overwrites of the title do not break track identity/scrobbling.
+//    - Sends playing_now on real playback start and submits a single listen
+//      once the threshold (min(duration * percent, 240s)) is reached, or
+//      queues it for retry if offline.
+//    - Adds a small draggable "LB" floating button in a passthrough UIWindow;
+//      tap it to configure token/options and view/copy/clear logs.
+//
+
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+#import <MediaPlayer/MediaPlayer.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <math.h>
+
+static NSString * const kLBVersion = @"1.0.0";
+static NSString * const kLBClientName = @"coda-listenbrainz-tweak";
+
+static NSString * const kLBTokenKey = @"CodaLBToken";
+static NSString * const kLBUserNameKey = @"CodaLBUserName";
+static NSString * const kLBEnabledKey = @"CodaLBEnabled";
+static NSString * const kLBPlayingNowKey = @"CodaLBPlayingNowEnabled";
+static NSString * const kLBThresholdKey = @"CodaLBThresholdPercent";
+static NSString * const kLBLogEnabledKey = @"CodaLBLogEnabled";
+static NSString * const kLBPillCenterXKey = @"CodaLBPillCenterX";
+static NSString * const kLBPillCenterYKey = @"CodaLBPillCenterY";
+static NSString * const kLBPendingKey = @"CodaLBPendingListens";
+static NSString * const kLBLogLinesKey = @"CodaLBLogLines";
+
+static NSString * const kLBLogChangedNotification = @"CodaLBLogDidChangeNotification";
+static NSString * const kLBStateChangedNotification = @"CodaLBStateDidChangeNotification";
+static NSString * const kLBSettingsClosedNotification = @"CodaLBSettingsDidCloseNotification";
+
+static NSString * const kLBAPIBase = @"https://api.listenbrainz.org";
+static const NSUInteger kLBMaxLogLines = 300;
+static const NSUInteger kLBMaxPending = 80;
+
+static void *gOrigSetNowPlayingInfo = NULL;
+
+static NSString *LBString(id value) {
+    if ([value isKindOfClass:[NSString class]]) return (NSString *)value;
+    if ([value isKindOfClass:[NSNumber class]]) return [(NSNumber *)value stringValue];
+    return @"";
+}
+
+static double LBDouble(id value) {
+    if ([value isKindOfClass:[NSNumber class]]) return [(NSNumber *)value doubleValue];
+    if ([value isKindOfClass:[NSString class]]) return [(NSString *)value doubleValue];
+    return 0.0;
+}
+
+static NSString *LBTimeStamp(void) {
+    static NSDateFormatter *fmt = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.dateFormat = @"HH:mm:ss";
+        fmt.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    });
+    return [fmt stringFromDate:[NSDate date]];
+}
+
+static double LBNow(void) {
+    return [[NSDate date] timeIntervalSince1970];
+}
+
+#pragma mark - Track state
+
+@interface CodaLBTrackState : NSObject
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *artist;
+@property (nonatomic, copy) NSString *album;
+@property (nonatomic, copy) NSString *lastRawTitle;
+@property (nonatomic, copy) NSString *lastLoggedLyricTitle;
+@property (nonatomic) double duration;
+@property (nonatomic) double lastElapsed;
+@property (nonatomic) double lastObservedAt;
+@property (nonatomic) double lastProgressAt;
+@property (nonatomic) double listenedSeconds;
+@property (nonatomic) double startedAt;
+@property (nonatomic) NSInteger listenedAt;
+@property (nonatomic) BOOL confirmed;
+@property (nonatomic) BOOL playingNowSent;
+@property (nonatomic) BOOL submitted;
+@property (nonatomic) BOOL missingTokenLogged;
+@end
+
+@implementation CodaLBTrackState
+@end
+
+#pragma mark - Floating button / overlay window
+
+@interface CodaLBFloatingButton : UIButton <UIGestureRecognizerDelegate>
+@property (nonatomic, copy) void (^onTap)(void);
+@property (nonatomic, copy) void (^onMoved)(CGPoint center);
+@property (nonatomic, strong) UIPanGestureRecognizer *pan;
+@property (nonatomic) CGPoint dragStartCenter;
+@end
+
+@implementation CodaLBFloatingButton
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor colorWithWhite:0.45 alpha:1.0];
+        [self setTitle:@"LB" forState:UIControlStateNormal];
+        [self setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        self.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightHeavy];
+        self.layer.cornerRadius = 21.0;
+        self.layer.shadowColor = [UIColor blackColor].CGColor;
+        self.layer.shadowOpacity = 0.28;
+        self.layer.shadowRadius = 6.0;
+        self.layer.shadowOffset = CGSizeMake(0, 2);
+        [self addTarget:self action:@selector(handleTap) forControlEvents:UIControlEventTouchUpInside];
+
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+        pan.delegate = self;
+        pan.cancelsTouchesInView = YES;
+        [self addGestureRecognizer:pan];
+        self.pan = pan;
+    }
+    return self;
+}
+
+- (void)handleTap {
+    if (self.onTap) self.onTap();
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (gestureRecognizer == self.pan) {
+        CGPoint t = [self.pan translationInView:self.superview];
+        return hypot(t.x, t.y) > 5.0;
+    }
+    return YES;
+}
+
+- (void)handlePan:(UIPanGestureRecognizer *)pan {
+    UIView *parent = self.superview;
+    if (!parent) return;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        self.dragStartCenter = self.center;
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint t = [pan translationInView:parent];
+        CGPoint c = self.dragStartCenter;
+        c.x += t.x;
+        c.y += t.y;
+        CGFloat half = self.bounds.size.width / 2.0;
+        c.x = MAX(half, MIN(parent.bounds.size.width - half, c.x));
+        c.y = MAX(half + 20.0, MIN(parent.bounds.size.height - half - 20.0, c.y));
+        self.center = c;
+    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        if (self.onMoved) self.onMoved(self.center);
+    }
+}
+
+@end
+
+@interface CodaLBOverlayWindow : UIWindow
+@property (nonatomic, weak) CodaLBFloatingButton *button;
+@end
+
+@implementation CodaLBOverlayWindow
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || !self.button || self.button.hidden) return nil;
+    CodaLBFloatingButton *button = self.button;
+    CGPoint p = [button convertPoint:point fromView:self];
+    CGRect hit = CGRectInset(button.bounds, -8.0, -8.0);
+    if (CGRectContainsPoint(hit, p)) {
+        UIView *v = [button hitTest:p withEvent:event];
+        return v ?: button;
+    }
+    return nil;
+}
+
+@end
+
+#pragma mark - Manager interface
+
+@interface CodaLBManager : NSObject
++ (instancetype)shared;
+- (void)start;
+- (void)observeInfo:(NSDictionary *)info;
+- (BOOL)isEnabled;
+- (BOOL)playingNowEnabled;
+- (BOOL)logEnabled;
+- (double)thresholdPercent;
+- (NSString *)token;
+- (NSString *)userName;
+- (void)setEnabled:(BOOL)enabled;
+- (void)setPlayingNowEnabled:(BOOL)enabled;
+- (void)setLogEnabled:(BOOL)enabled;
+- (void)setThresholdPercent:(double)percent;
+- (void)validateAndSaveToken:(NSString *)token completion:(void (^)(BOOL ok, NSString *message))completion;
+- (NSString *)statusText;
+- (NSString *)logsText;
+- (void)clearLogs;
+- (void)openSettings;
+@end
+
+#pragma mark - Settings view controller
+
+@interface CodaLBSettingsViewController : UIViewController <UITextFieldDelegate>
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIStackView *stackView;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UITextField *tokenField;
+@property (nonatomic, strong) UIButton *showTokenButton;
+@property (nonatomic, strong) UIButton *saveTokenButton;
+@property (nonatomic, strong) UISwitch *enabledSwitch;
+@property (nonatomic, strong) UISwitch *playingNowSwitch;
+@property (nonatomic, strong) UISwitch *logSwitch;
+@property (nonatomic, strong) UITextField *thresholdField;
+@property (nonatomic, strong) UITextView *logView;
+@property (nonatomic, strong) NSTimer *refreshTimer;
+@end
+
+@implementation CodaLBSettingsViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"ListenBrainz 播放上报";
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                      target:self
+                                                      action:@selector(closeTapped)];
+
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+    [self.view addSubview:scroll];
+    self.scrollView = scroll;
+
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 12.0;
+    stack.layoutMargins = UIEdgeInsetsMake(16, 16, 32, 16);
+    stack.layoutMarginsRelativeArrangement = YES;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:stack];
+    self.stackView = stack;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor],
+    ]];
+
+    // Status card
+    [stack addArrangedSubview:[self sectionLabel:@"状态"]];
+    UILabel *status = [[UILabel alloc] init];
+    status.numberOfLines = 0;
+    status.font = [UIFont monospacedSystemFontOfSize:12.5 weight:UIFontWeightRegular];
+    status.textColor = [UIColor labelColor];
+    status.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    status.layer.cornerRadius = 12.0;
+    status.layer.masksToBounds = YES;
+    status.layoutMargins = UIEdgeInsetsMake(12, 12, 12, 12);
+    self.statusLabel = status;
+    [stack addArrangedSubview:status];
+
+    // Token card
+    [stack addArrangedSubview:[self sectionLabel:@"ListenBrainz 账号"]];
+
+    UIStackView *tokenCard = [[UIStackView alloc] init];
+    tokenCard.axis = UILayoutConstraintAxisVertical;
+    tokenCard.spacing = 10.0;
+    tokenCard.layoutMargins = UIEdgeInsetsMake(12, 12, 12, 12);
+    tokenCard.layoutMarginsRelativeArrangement = YES;
+    tokenCard.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    tokenCard.layer.cornerRadius = 12.0;
+    tokenCard.layer.masksToBounds = YES;
+
+    UILabel *tokenHint = [[UILabel alloc] init];
+    tokenHint.text = @"在 listenbrainz.org/settings 的 User token 一栏获取。Token 仅保存在本机 Coda 的用户配置中。";
+    tokenHint.numberOfLines = 0;
+    tokenHint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    tokenHint.textColor = [UIColor secondaryLabelColor];
+    [tokenCard addArrangedSubview:tokenHint];
+
+    UIStackView *tokenRow = [[UIStackView alloc] init];
+    tokenRow.axis = UILayoutConstraintAxisHorizontal;
+    tokenRow.spacing = 8.0;
+    tokenRow.alignment = UIStackViewAlignmentCenter;
+
+    UITextField *tokenField = [[UITextField alloc] init];
+    tokenField.borderStyle = UITextBorderStyleRoundedRect;
+    tokenField.placeholder = @"粘贴 User Token";
+    tokenField.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
+    tokenField.secureTextEntry = YES;
+    tokenField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    tokenField.autocorrectionType = UITextAutocorrectionTypeNo;
+    tokenField.spellCheckingType = UITextSpellCheckingTypeNo;
+    tokenField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    tokenField.delegate = self;
+    tokenField.text = [[CodaLBManager shared] token];
+    tokenField.inputAccessoryView = [self keyboardToolbar];
+    [tokenRow addArrangedSubview:tokenField];
+    self.tokenField = tokenField;
+
+    UIButton *showBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [showBtn setTitle:@"显示" forState:UIControlStateNormal];
+    showBtn.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    [showBtn addTarget:self action:@selector(toggleTokenVisibility) forControlEvents:UIControlEventTouchUpInside];
+    [showBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [tokenRow addArrangedSubview:showBtn];
+    self.showTokenButton = showBtn;
+    [tokenCard addArrangedSubview:tokenRow];
+
+    UIButton *saveBtn = [self actionButtonWithTitle:@"校验并保存 Token" color:[UIColor colorWithRed:0.949 green:0.302 blue:0.620 alpha:1.0]];
+    [saveBtn addTarget:self action:@selector(saveTokenTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.saveTokenButton = saveBtn;
+    [tokenCard addArrangedSubview:saveBtn];
+    [stack addArrangedSubview:tokenCard];
+
+    // Options card
+    [stack addArrangedSubview:[self sectionLabel:@"上报设置"]];
+    UIStackView *optionsCard = [[UIStackView alloc] init];
+    optionsCard.axis = UILayoutConstraintAxisVertical;
+    optionsCard.spacing = 12.0;
+    optionsCard.layoutMargins = UIEdgeInsetsMake(12, 12, 12, 12);
+    optionsCard.layoutMarginsRelativeArrangement = YES;
+    optionsCard.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    optionsCard.layer.cornerRadius = 12.0;
+    optionsCard.layer.masksToBounds = YES;
+
+    UISwitch *enabledSwitch = [[UISwitch alloc] init];
+    enabledSwitch.onTintColor = [UIColor colorWithRed:0.949 green:0.302 blue:0.620 alpha:1.0];
+    enabledSwitch.on = [[CodaLBManager shared] isEnabled];
+    [enabledSwitch addTarget:self action:@selector(enabledChanged:) forControlEvents:UIControlEventValueChanged];
+    self.enabledSwitch = enabledSwitch;
+    [optionsCard addArrangedSubview:[self rowWithTitle:@"启用自动上报" control:enabledSwitch]];
+
+    UISwitch *nowSwitch = [[UISwitch alloc] init];
+    nowSwitch.onTintColor = enabledSwitch.onTintColor;
+    nowSwitch.on = [[CodaLBManager shared] playingNowEnabled];
+    [nowSwitch addTarget:self action:@selector(playingNowChanged:) forControlEvents:UIControlEventValueChanged];
+    self.playingNowSwitch = nowSwitch;
+    [optionsCard addArrangedSubview:[self rowWithTitle:@"开始播放时发送 playing_now" control:nowSwitch]];
+
+    UISwitch *logSwitch = [[UISwitch alloc] init];
+    logSwitch.onTintColor = enabledSwitch.onTintColor;
+    logSwitch.on = [[CodaLBManager shared] logEnabled];
+    [logSwitch addTarget:self action:@selector(logChanged:) forControlEvents:UIControlEventValueChanged];
+    self.logSwitch = logSwitch;
+    [optionsCard addArrangedSubview:[self rowWithTitle:@"记录调试日志" control:logSwitch]];
+
+    UIStackView *thresholdRow = [[UIStackView alloc] init];
+    thresholdRow.axis = UILayoutConstraintAxisHorizontal;
+    thresholdRow.spacing = 8.0;
+    thresholdRow.alignment = UIStackViewAlignmentCenter;
+    UILabel *thLabel = [[UILabel alloc] init];
+    thLabel.text = @"上报门槛 (%)";
+    thLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    thLabel.numberOfLines = 0;
+    [thresholdRow addArrangedSubview:thLabel];
+    UITextField *thField = [[UITextField alloc] init];
+    thField.borderStyle = UITextBorderStyleRoundedRect;
+    thField.keyboardType = UIKeyboardTypeNumberPad;
+    thField.textAlignment = NSTextAlignmentCenter;
+    thField.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightRegular];
+    thField.text = [NSString stringWithFormat:@"%.0f", [[CodaLBManager shared] thresholdPercent]];
+    thField.delegate = self;
+    thField.inputAccessoryView = [self keyboardToolbar];
+    [thField.widthAnchor constraintEqualToConstant:64.0].active = YES;
+    [thField addTarget:self action:@selector(thresholdEditingChanged:) forControlEvents:UIControlEventEditingChanged];
+    [thresholdRow addArrangedSubview:thField];
+    self.thresholdField = thField;
+    [optionsCard addArrangedSubview:thresholdRow];
+
+    UILabel *thHint = [[UILabel alloc] init];
+    thHint.text = @"达到 min(曲长 × 百分比, 240 秒) 时提交单条收听记录；播完或达到门槛即上报。";
+    thHint.numberOfLines = 0;
+    thHint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    thHint.textColor = [UIColor secondaryLabelColor];
+    [optionsCard addArrangedSubview:thHint];
+    [stack addArrangedSubview:optionsCard];
+
+    // Log card
+    [stack addArrangedSubview:[self sectionLabel:@"调试日志"]];
+    UIStackView *logCard = [[UIStackView alloc] init];
+    logCard.axis = UILayoutConstraintAxisVertical;
+    logCard.spacing = 8.0;
+    logCard.layoutMargins = UIEdgeInsetsMake(12, 12, 12, 12);
+    logCard.layoutMarginsRelativeArrangement = YES;
+    logCard.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    logCard.layer.cornerRadius = 12.0;
+    logCard.layer.masksToBounds = YES;
+
+    UITextView *logView = [[UITextView alloc] init];
+    logView.editable = NO;
+    logView.selectable = YES;
+    logView.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    logView.backgroundColor = [UIColor tertiarySystemGroupedBackgroundColor];
+    logView.layer.cornerRadius = 8.0;
+    logView.textContainerInset = UIEdgeInsetsMake(8, 8, 8, 8);
+    logView.text = [[CodaLBManager shared] logsText];
+    [logView.heightAnchor constraintEqualToConstant:280.0].active = YES;
+    self.logView = logView;
+    [logCard addArrangedSubview:logView];
+
+    UIStackView *logBtns = [[UIStackView alloc] init];
+    logBtns.axis = UILayoutConstraintAxisHorizontal;
+    logBtns.spacing = 8.0;
+    logBtns.distribution = UIStackViewDistributionFillEqually;
+    [logBtns addArrangedSubview:[self smallButtonWithTitle:@"刷新" action:@selector(refreshLogTapped)]];
+    [logBtns addArrangedSubview:[self smallButtonWithTitle:@"复制日志" action:@selector(copyLogTapped)]];
+    [logBtns addArrangedSubview:[self smallButtonWithTitle:@"清空日志" action:@selector(clearLogTapped)]];
+    [logCard addArrangedSubview:logBtns];
+    [stack addArrangedSubview:logCard];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(logChangedNotification:)
+                                                 name:kLBLogChangedNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(stateChangedNotification:)
+                                                 name:kLBStateChangedNotification
+                                               object:nil];
+    [self refreshUI];
+}
+
+- (void)dealloc {
+    [self.refreshTimer invalidate];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (UILabel *)sectionLabel:(NSString *)text {
+    UILabel *l = [[UILabel alloc] init];
+    l.text = text;
+    l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    l.textColor = [UIColor secondaryLabelColor];
+    l.accessibilityTraits = UIAccessibilityTraitHeader;
+    return l;
+}
+
+- (UIView *)rowWithTitle:(NSString *)title control:(UIView *)control {
+    UIStackView *row = [[UIStackView alloc] init];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 10.0;
+    UILabel *l = [[UILabel alloc] init];
+    l.text = title;
+    l.numberOfLines = 0;
+    l.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    [l setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [l setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [row addArrangedSubview:l];
+    [row addArrangedSubview:control];
+    [control setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    return row;
+}
+
+- (UIButton *)actionButtonWithTitle:(NSString *)title color:(UIColor *)color {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    b.backgroundColor = color;
+    b.layer.cornerRadius = 10.0;
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    [b.heightAnchor constraintEqualToConstant:44.0].active = YES;
+    return b;
+}
+
+- (UIButton *)smallButtonWithTitle:(NSString *)title action:(SEL)action {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    b.backgroundColor = [UIColor tertiarySystemGroupedBackgroundColor];
+    b.layer.cornerRadius = 8.0;
+    [b.heightAnchor constraintEqualToConstant:36.0].active = YES;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (UIView *)keyboardToolbar {
+    UIToolbar *tb = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 0, 44)];
+    tb.items = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonItemStyleDone target:self action:@selector(dismissKeyboard)],
+    ];
+    [tb sizeToFit];
+    return tb;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self.refreshTimer invalidate];
+    self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                         target:self
+                                                       selector:@selector(refreshUI)
+                                                       userInfo:nil
+                                                        repeats:YES];
+    [self refreshUI];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    [self.refreshTimer invalidate];
+    self.refreshTimer = nil;
+    [[NSNotificationCenter defaultCenter] postNotificationName:kLBSettingsClosedNotification object:nil];
+}
+
+- (void)refreshUI {
+    NSString *status = [[CodaLBManager shared] statusText];
+    if (![self.statusLabel.text isEqualToString:status]) self.statusLabel.text = status;
+    NSString *logs = [[CodaLBManager shared] logsText];
+    if (![self.logView.text isEqualToString:logs]) {
+        self.logView.text = logs;
+        if (logs.length > 0) {
+            NSRange end = NSMakeRange(logs.length, 0);
+            [self.logView scrollRangeToVisible:end];
+        }
+    }
+}
+
+- (void)refreshLogTapped {
+    [self refreshUI];
+}
+
+- (void)copyLogTapped {
+    NSString *logs = [[CodaLBManager shared] logsText];
+    if (logs.length == 0) logs = @"（暂无日志）";
+    [UIPasteboard generalPasteboard].string = logs;
+    [self flashToast:@"日志已复制到剪贴板"];
+}
+
+- (void)clearLogTapped {
+    [[CodaLBManager shared] clearLogs];
+    [self refreshUI];
+}
+
+- (void)flashToast:(NSString *)text {
+    UILabel *toast = [[UILabel alloc] init];
+    toast.text = text;
+    toast.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    toast.textColor = [UIColor whiteColor];
+    toast.backgroundColor = [UIColor colorWithWhite:0 alpha:0.78];
+    toast.layer.cornerRadius = 12.0;
+    toast.layer.masksToBounds = YES;
+    toast.textAlignment = NSTextAlignmentCenter;
+    toast.numberOfLines = 0;
+    toast.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:toast];
+    [NSLayoutConstraint activateConstraints:@[
+        [toast.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [toast.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-24],
+        [toast.widthAnchor constraintLessThanOrEqualToConstant:260],
+        [toast.heightAnchor constraintGreaterThanOrEqualToConstant:36],
+    ]];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [toast removeFromSuperview];
+    });
+}
+
+- (void)closeTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)dismissKeyboard {
+    [self.view endEditing:YES];
+    [self commitThreshold];
+}
+
+- (void)toggleTokenVisibility {
+    self.tokenField.secureTextEntry = !self.tokenField.secureTextEntry;
+    [self.showTokenButton setTitle:self.tokenField.secureTextEntry ? @"显示" : @"隐藏" forState:UIControlStateNormal];
+}
+
+- (void)saveTokenTapped {
+    [self.view endEditing:YES];
+    [self commitThreshold];
+    NSString *token = self.tokenField.text ?: @"";
+    self.saveTokenButton.enabled = NO;
+    [self.saveTokenButton setTitle:@"校验中…" forState:UIControlStateNormal];
+    __weak typeof(self) weakSelf = self;
+    [[CodaLBManager shared] validateAndSaveToken:token completion:^(BOOL ok, NSString *message) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.saveTokenButton.enabled = YES;
+            [self.saveTokenButton setTitle:@"校验并保存 Token" forState:UIControlStateNormal];
+            self.tokenField.text = [[CodaLBManager shared] token];
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:(ok ? @"保存成功" : @"校验失败")
+                                 message:message ?: @""
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+            [self refreshUI];
+        });
+    }];
+}
+
+- (void)enabledChanged:(UISwitch *)sender {
+    [[CodaLBManager shared] setEnabled:sender.isOn];
+    [self refreshUI];
+}
+
+- (void)playingNowChanged:(UISwitch *)sender {
+    [[CodaLBManager shared] setPlayingNowEnabled:sender.isOn];
+    [self refreshUI];
+}
+
+- (void)logChanged:(UISwitch *)sender {
+    [[CodaLBManager shared] setLogEnabled:sender.isOn];
+    [self refreshUI];
+}
+
+- (void)thresholdEditingChanged:(UITextField *)sender {
+    // Clamp only on end editing / Done; avoid fighting the user while typing.
+}
+
+- (void)commitThreshold {
+    NSString *raw = self.thresholdField.text ?: @"";
+    double value = [raw doubleValue];
+    if (!(value > 0)) value = 50.0;
+    value = MAX(1.0, MIN(100.0, value));
+    self.thresholdField.text = [NSString stringWithFormat:@"%.0f", value];
+    [[CodaLBManager shared] setThresholdPercent:value];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    return NO;
+}
+
+- (void)textFieldDidEndEditing:(UITextField *)textField {
+    if (textField == self.thresholdField) [self commitThreshold];
+}
+
+- (void)logChangedNotification:(NSNotification *)note {
+    [self refreshUI];
+}
+
+- (void)stateChangedNotification:(NSNotification *)note {
+    [self refreshUI];
+}
+
+@end
+
+#pragma mark - Manager implementation
+
+@interface CodaLBManager ()
+@property (nonatomic, strong) CodaLBTrackState *currentTrack;
+@property (nonatomic, strong) CodaLBOverlayWindow *overlayWindow;
+@property (nonatomic, copy) NSString *lastError;
+@end
+
+@implementation CodaLBManager {
+    BOOL _started;
+    BOOL _settingsOpen;
+    BOOL _flushingPending;
+    double _lastFlushAttempt;
+    NSMutableArray<NSString *> *_logLines;
+    NSMutableArray<NSDictionary *> *_pendingQueue;
+    NSURLSession *_session;
+    NSTimer *_timer;
+}
+
++ (instancetype)shared {
+    static CodaLBManager *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[CodaLBManager alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        [d registerDefaults:@{
+            kLBEnabledKey: @YES,
+            kLBPlayingNowKey: @YES,
+            kLBLogEnabledKey: @YES,
+            kLBThresholdKey: @50,
+        }];
+        _logLines = [NSMutableArray arrayWithArray:[d arrayForKey:kLBLogLinesKey] ?: @[]];
+        if (_logLines.count > kLBMaxLogLines) {
+            [_logLines removeObjectsInRange:NSMakeRange(0, _logLines.count - kLBMaxLogLines)];
+        }
+        _pendingQueue = [NSMutableArray arrayWithArray:[d arrayForKey:kLBPendingKey] ?: @[]];
+        if (_pendingQueue.count > kLBMaxPending) {
+            [_pendingQueue removeObjectsInRange:NSMakeRange(0, _pendingQueue.count - kLBMaxPending)];
+        }
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 15.0;
+        cfg.timeoutIntervalForResource = 25.0;
+        cfg.HTTPAdditionalHeaders = @{@"Accept": @"application/json"};
+        _session = [NSURLSession sessionWithConfiguration:cfg];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(appDidBecomeActive:)
+                                                     name:UIApplicationDidBecomeActiveNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(settingsClosedNotification:)
+                                                     name:kLBSettingsClosedNotification
+                                                   object:nil];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_timer invalidate];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+#pragma mark Settings values
+
+- (BOOL)isEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kLBEnabledKey];
+}
+
+- (BOOL)playingNowEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kLBPlayingNowKey];
+}
+
+- (BOOL)logEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kLBLogEnabledKey];
+}
+
+- (double)thresholdPercent {
+    double v = [[NSUserDefaults standardUserDefaults] doubleForKey:kLBThresholdKey];
+    if (!(v > 0)) v = 50.0;
+    return MAX(1.0, MIN(100.0, v));
+}
+
+- (NSString *)token {
+    NSString *t = [[NSUserDefaults standardUserDefaults] stringForKey:kLBTokenKey];
+    return t ?: @"";
+}
+
+- (NSString *)userName {
+    NSString *u = [[NSUserDefaults standardUserDefaults] stringForKey:kLBUserNameKey];
+    return u ?: @"";
+}
+
+- (void)setEnabled:(BOOL)enabled {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    BOOL old = [d boolForKey:kLBEnabledKey];
+    [d setBool:enabled forKey:kLBEnabledKey];
+    if (old != enabled) {
+        [self appendLog:(enabled ? @"自动上报已开启" : @"自动上报已关闭") isError:NO];
+        if (enabled) {
+            if (self.currentTrack && self.currentTrack.confirmed) {
+                [self sendPlayingNowIfNeededForTrack:self.currentTrack];
+                [self maybeSubmitCurrentTrack];
+            }
+            [self flushPendingQueue];
+        }
+        [self updateFloatingButtonAppearance];
+        [self postStateChange];
+    }
+}
+
+- (void)setPlayingNowEnabled:(BOOL)enabled {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    BOOL old = [d boolForKey:kLBPlayingNowKey];
+    [d setBool:enabled forKey:kLBPlayingNowKey];
+    if (old != enabled) {
+        [self appendLog:(enabled ? @"playing_now 已开启" : @"playing_now 已关闭（仅结束时上报）") isError:NO];
+        if (enabled && self.currentTrack && self.currentTrack.confirmed && !self.currentTrack.playingNowSent) {
+            [self sendPlayingNowIfNeededForTrack:self.currentTrack];
+        }
+    }
+}
+
+- (void)setLogEnabled:(BOOL)enabled {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    BOOL old = [d boolForKey:kLBLogEnabledKey];
+    [d setBool:enabled forKey:kLBLogEnabledKey];
+    if (old != enabled) {
+        if (enabled) {
+            [self appendLog:@"调试日志记录已开启" isError:NO];
+        } else {
+            NSLog(@"[CodaLB] 调试日志记录已关闭");
+        }
+    }
+    [self postStateChange];
+}
+
+- (void)setThresholdPercent:(double)percent {
+    double clamped = MAX(1.0, MIN(100.0, percent));
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    double old = [self thresholdPercent];
+    [d setDouble:clamped forKey:kLBThresholdKey];
+    if (fabs(old - clamped) > 0.01) {
+        [self appendLog:[NSString stringWithFormat:@"上报门槛已设为 %.0f%%", clamped] isError:NO];
+    }
+    [self postStateChange];
+}
+
+#pragma mark Logging
+
+- (void)log:(NSString *)format, ... {
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    [self appendLog:message isError:NO];
+}
+
+- (void)logError:(NSString *)format, ... {
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    [self appendLog:message isError:YES];
+}
+
+- (void)appendLog:(NSString *)message isError:(BOOL)isError {
+    if (![NSThread isMainThread]) {
+        NSString *copy = [message copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self appendLog:copy isError:isError];
+        });
+        return;
+    }
+    NSString *line = [NSString stringWithFormat:@"[%@] %@%@", LBTimeStamp(), isError ? @"❌ " : @"", message];
+    NSLog(@"[CodaLB] %@", line);
+    if (![self logEnabled]) return;
+    [_logLines addObject:line];
+    if (_logLines.count > kLBMaxLogLines) {
+        [_logLines removeObjectsInRange:NSMakeRange(0, _logLines.count - kLBMaxLogLines)];
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:[_logLines copy] forKey:kLBLogLinesKey];
+    [[NSNotificationCenter defaultCenter] postNotificationName:kLBLogChangedNotification object:nil];
+}
+
+- (NSString *)logsText {
+    if (![NSThread isMainThread]) {
+        __block NSString *text = nil;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            text = [[CodaLBManager shared] logsText];
+        });
+        return text ?: @"";
+    }
+    return [_logLines componentsJoinedByString:@"\n"];
+}
+
+- (void)clearLogs {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self clearLogs]; });
+        return;
+    }
+    [_logLines removeAllObjects];
+    [[NSUserDefaults standardUserDefaults] setObject:@[] forKey:kLBLogLinesKey];
+    [[NSNotificationCenter defaultCenter] postNotificationName:kLBLogChangedNotification object:nil];
+}
+
+- (void)postStateChange {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self postStateChange]; });
+        return;
+    }
+    [[NSNotificationCenter defaultCenter] postNotificationName:kLBStateChangedNotification object:nil];
+    [self updateFloatingButtonAppearance];
+}
+
+- (void)updateFloatingButtonAppearance {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self updateFloatingButtonAppearance]; });
+        return;
+    }
+    CodaLBFloatingButton *btn = self.overlayWindow.button;
+    if (!btn) return;
+    if ([self token].length == 0) {
+        btn.backgroundColor = [UIColor colorWithWhite:0.45 alpha:1.0];
+    } else if (self.lastError.length > 0) {
+        btn.backgroundColor = [UIColor systemRedColor];
+    } else {
+        btn.backgroundColor = [UIColor colorWithRed:0.949 green:0.302 blue:0.620 alpha:1.0];
+    }
+}
+
+#pragma mark Lifecycle
+
+- (void)start {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [[CodaLBManager shared] start]; });
+        return;
+    }
+    if (_started) return;
+    _started = YES;
+    [self appendLog:[NSString stringWithFormat:@"CodaListenBrainz 已加载 v%@", kLBVersion] isError:NO];
+    [self ensureOverlay];
+    [self updateFloatingButtonAppearance];
+    [_timer invalidate];
+    _timer = [NSTimer timerWithTimeInterval:1.0 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+    _timer.tolerance = 0.15;
+    [[NSRunLoop mainRunLoop] addTimer:_timer forMode:NSRunLoopCommonModes];
+    [self tick];
+    [self flushPendingQueue];
+}
+
+- (void)appDidBecomeActive:(NSNotification *)note {
+    [self appendLog:@"App 回到前台，刷新上报状态" isError:NO];
+    [self ensureOverlay];
+    [self flushPendingQueue];
+}
+
+- (void)tick {
+    if (!self.overlayWindow) [self ensureOverlay];
+    [self clampFloatingPillIfNeeded];
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    [self observeInfo:info];
+    double now = LBNow();
+    if (_pendingQueue.count > 0 && !_flushingPending && now - _lastFlushAttempt > 60.0) {
+        [self flushPendingQueue];
+    }
+}
+
+#pragma mark Overlay
+
+- (UIWindowScene *)activeWindowScene {
+    UIWindowScene *fallback = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        if (ws.activationState == UISceneActivationStateForegroundActive) return ws;
+        if (ws.activationState == UISceneActivationStateForegroundInactive && !fallback) fallback = ws;
+    }
+    return fallback;
+}
+
+- (void)ensureOverlay {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self ensureOverlay]; });
+        return;
+    }
+    if (self.overlayWindow) return;
+    UIWindowScene *scene = [self activeWindowScene];
+    if (!scene) return;
+
+    CGRect bounds = scene.coordinateSpace.bounds;
+    CodaLBOverlayWindow *win = [[CodaLBOverlayWindow alloc] initWithWindowScene:scene];
+    win.frame = bounds;
+    win.windowLevel = UIWindowLevelAlert + 50.0;
+    win.backgroundColor = [UIColor clearColor];
+    UIViewController *root = [[UIViewController alloc] init];
+    root.view.backgroundColor = [UIColor clearColor];
+    win.rootViewController = root;
+    root.view.frame = win.bounds;
+    root.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    CodaLBFloatingButton *btn = [[CodaLBFloatingButton alloc] initWithFrame:CGRectMake(0, 0, 42, 42)];
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    CGPoint center;
+    if ([d objectForKey:kLBPillCenterXKey] && [d objectForKey:kLBPillCenterYKey]) {
+        center = CGPointMake([d doubleForKey:kLBPillCenterXKey], [d doubleForKey:kLBPillCenterYKey]);
+    } else {
+        center = CGPointMake(bounds.size.width - 27.0, bounds.size.height * 0.38);
+    }
+    center = [self clampedPillCenter:center inBounds:bounds];
+    btn.center = center;
+    __weak typeof(self) weakSelf = self;
+    btn.onTap = ^{
+        [[CodaLBManager shared] openSettings];
+    };
+    btn.onMoved = ^(CGPoint c) {
+        [weakSelf floatingButtonMovedToCenter:c];
+    };
+    [root.view addSubview:btn];
+    win.button = btn;
+    win.hidden = NO;
+    self.overlayWindow = win;
+    [self updateFloatingButtonAppearance];
+}
+
+- (CGPoint)clampedPillCenter:(CGPoint)c inBounds:(CGRect)b {
+    CGFloat margin = 8.0;
+    CGFloat half = 21.0;
+    c.x = MAX(margin + half, MIN(b.size.width - margin - half, c.x));
+    c.y = MAX(margin + half + 24.0, MIN(b.size.height - margin - half - 20.0, c.y));
+    return c;
+}
+
+- (void)clampFloatingPillIfNeeded {
+    if (!self.overlayWindow || !self.overlayWindow.button) return;
+    CGRect b = self.overlayWindow.bounds;
+    CGPoint c = self.overlayWindow.button.center;
+    CGPoint clamped = [self clampedPillCenter:c inBounds:b];
+    if (fabs(clamped.x - c.x) > 0.5 || fabs(clamped.y - c.y) > 0.5) {
+        self.overlayWindow.button.center = clamped;
+    }
+}
+
+- (void)floatingButtonMovedToCenter:(CGPoint)center {
+    if (!self.overlayWindow) return;
+    CGRect b = self.overlayWindow.bounds;
+    CGPoint clamped = [self clampedPillCenter:center inBounds:b];
+    // Snap to nearest horizontal edge for a tidy resting spot.
+    CGFloat margin = 8.0 + 21.0;
+    CGFloat mid = b.size.width / 2.0;
+    clamped.x = (clamped.x < mid) ? margin : (b.size.width - margin);
+    [UIView animateWithDuration:0.2 animations:^{
+        self.overlayWindow.button.center = clamped;
+    }];
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setDouble:clamped.x forKey:kLBPillCenterXKey];
+    [d setDouble:clamped.y forKey:kLBPillCenterYKey];
+}
+
+- (UIViewController *)topPresentingViewController {
+    UIWindow *key = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (w == self.overlayWindow) continue;
+            if (w.isKeyWindow) { key = w; break; }
+        }
+        if (key) break;
+    }
+    if (!key) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w == self.overlayWindow) continue;
+                if (!w.hidden && w.windowLevel <= UIWindowLevelNormal) { key = w; break; }
+            }
+            if (key) break;
+        }
+    }
+    UIViewController *vc = key.rootViewController;
+    while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
+- (void)openSettings {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self openSettings]; });
+        return;
+    }
+    if (_settingsOpen) return;
+    UIViewController *top = [self topPresentingViewController];
+    if (!top) {
+        [self appendLog:@"找不到可用于展示设置页的界面" isError:YES];
+        return;
+    }
+    _settingsOpen = YES;
+    if (self.overlayWindow) self.overlayWindow.hidden = YES;
+    CodaLBSettingsViewController *vc = [[CodaLBSettingsViewController alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    [top presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)settingsClosedNotification:(NSNotification *)note {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self settingsClosedNotification:note]; });
+        return;
+    }
+    _settingsOpen = NO;
+    if (self.overlayWindow) {
+        self.overlayWindow.hidden = NO;
+        [self updateFloatingButtonAppearance];
+    }
+}
+
+#pragma mark Playback monitoring
+
+- (void)observeInfo:(NSDictionary *)info {
+    if (![NSThread isMainThread]) {
+        NSDictionary *copy = [info isKindOfClass:[NSDictionary class]] ? [info copy] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self observeInfo:copy]; });
+        return;
+    }
+    if (![info isKindOfClass:[NSDictionary class]]) {
+        if (self.currentTrack) [self finishCurrentTrackWithReason:@"播放信息清空"];
+        return;
+    }
+
+    NSString *rawTitle = LBString(info[MPMediaItemPropertyTitle]);
+    NSString *artist = LBString(info[MPMediaItemPropertyArtist]);
+    NSString *album = LBString(info[MPMediaItemPropertyAlbumTitle]);
+    double duration = LBDouble(info[MPMediaItemPropertyPlaybackDuration]);
+    double elapsed = LBDouble(info[MPNowPlayingInfoPropertyElapsedPlaybackTime]);
+    double rate = LBDouble(info[MPNowPlayingInfoPropertyPlaybackRate]);
+
+    if (rawTitle.length == 0) {
+        if (self.currentTrack) [self finishCurrentTrackWithReason:@"播放信息清空"];
+        return;
+    }
+
+    double now = LBNow();
+    CodaLBTrackState *cur = self.currentTrack;
+    BOOL isNew = NO;
+    if (!cur) {
+        isNew = YES;
+    } else {
+        BOOL artistChanged = ![artist isEqualToString:cur.artist];
+        BOOL albumChanged = ![album isEqualToString:cur.album];
+        BOOL durationChanged = (duration > 1.0 && cur.duration > 1.0 &&
+                                fabs(duration - cur.duration) > 1.5);
+        BOOL titleChanged = ![rawTitle isEqualToString:cur.lastRawTitle];
+
+        if (artistChanged || albumChanged || durationChanged) {
+            isNew = YES;
+        }
+        if (!isNew && titleChanged) {
+            if (cur.lastRawTitle.length == 0) {
+                isNew = YES;
+            } else if (elapsed < 2.0 && cur.lastElapsed > 2.0) {
+                // New metadata at elapsed ~0 after the previous track had
+                // progressed: a real track change, even if artist/album/duration
+                // happen to be identical.
+                isNew = YES;
+            } else {
+                // Same artist/album/duration, title changed while playback is
+                // already progressing: treat as lyric/display-line overwrite.
+                // Keep cur.title as the real song title.
+                if (!cur.lastLoggedLyricTitle.length) {
+                    [self appendLog:[NSString stringWithFormat:@"标题被显示行改写，保留真歌名「%@」（当前行：%@）", cur.title, rawTitle] isError:NO];
+                }
+                cur.lastLoggedLyricTitle = rawTitle;
+            }
+        }
+        if (!isNew && !titleChanged && rate > 0.05 && elapsed < 2.0 &&
+            cur.lastElapsed > 10.0 && cur.confirmed) {
+            // Same song restarted (repeat-one or manual replay).
+            isNew = YES;
+        }
+    }
+
+    if (isNew) {
+        if (cur) [self finishCurrentTrackWithReason:@"切换曲目"];
+        cur = [[CodaLBTrackState alloc] init];
+        cur.title = rawTitle;
+        cur.artist = artist;
+        cur.album = album;
+        cur.lastRawTitle = rawTitle;
+        cur.duration = duration;
+        cur.lastElapsed = elapsed;
+        cur.lastObservedAt = now;
+        cur.lastProgressAt = now;
+        cur.startedAt = now;
+        self.currentTrack = cur;
+        [self appendLog:[NSString stringWithFormat:@"检测到曲目: %@ - %@ | 时长 %.0fs", cur.title, cur.artist, cur.duration] isError:NO];
+    } else {
+        if (cur.duration <= 1.0 && duration > 1.0) {
+            cur.duration = duration;
+            [self appendLog:[NSString stringWithFormat:@"更新曲目时长: %.0fs", duration] isError:NO];
+        }
+        if (cur.lastRawTitle.length == 0) cur.lastRawTitle = rawTitle;
+    }
+
+    BOOL ratePlaying = rate > 0.05;
+
+    if (!cur.confirmed) {
+        if (ratePlaying && elapsed > cur.lastElapsed + 0.03) {
+            cur.confirmed = YES;
+            cur.startedAt = now - MAX(0.0, elapsed);
+            cur.lastProgressAt = now;
+            cur.lastObservedAt = now;
+            cur.lastElapsed = elapsed;
+            cur.listenedSeconds = 0;
+            [self appendLog:[NSString stringWithFormat:@"▶ 开始播放: %@ - %@ | 时长 %.0fs | 进度 %.1fs",
+                             cur.title, cur.artist, cur.duration, elapsed] isError:NO];
+            [self sendPlayingNowIfNeededForTrack:cur];
+            [self postStateChange];
+        } else {
+            // Waiting for real playback evidence (guards against stale
+            // NowPlaying info left over from a previous session on cold start).
+            cur.lastElapsed = elapsed;
+            cur.lastObservedAt = now;
+        }
+        return;
+    }
+
+    double dt = now - cur.lastObservedAt;
+    if (dt < 0) dt = 0;
+    if (dt > 3.0) dt = 1.0; // suspended/resumed gap: do not count a long pause
+
+    BOOL progressed = elapsed > cur.lastElapsed + 0.005;
+    if (progressed) cur.lastProgressAt = now;
+    BOOL stillProgressing = (now - cur.lastProgressAt) <= 3.0;
+
+    if (ratePlaying && stillProgressing) {
+        cur.listenedSeconds += dt;
+    }
+    cur.lastElapsed = elapsed;
+    cur.lastObservedAt = now;
+
+    [self maybeSubmitCurrentTrack];
+}
+
+- (void)finishCurrentTrackWithReason:(NSString *)reason {
+    CodaLBTrackState *cur = self.currentTrack;
+    if (!cur) return;
+    [self maybeSubmitCurrentTrack];
+    if (cur.confirmed) {
+        [self appendLog:[NSString stringWithFormat:@"结束播放（%@）: %@ - %@ | 已听 %.0fs | 已上报:%@",
+                         reason, cur.title, cur.artist, cur.listenedSeconds,
+                         cur.submitted ? @"是" : @"否"] isError:NO];
+    }
+    self.currentTrack = nil;
+    [self postStateChange];
+}
+
+- (double)thresholdSecondsForTrack:(CodaLBTrackState *)track {
+    double duration = track.duration;
+    double threshold = duration > 0.5 ? MIN(duration * [self thresholdPercent] / 100.0, 240.0) : 240.0;
+    return MAX(1.0, threshold);
+}
+
+- (void)sendPlayingNowIfNeededForTrack:(CodaLBTrackState *)track {
+    if (!track || !track.confirmed || track.playingNowSent) return;
+    if (![self isEnabled] || ![self playingNowEnabled]) return;
+    track.playingNowSent = YES;
+    if ([self token].length == 0) {
+        if (!track.missingTokenLogged) {
+            track.missingTokenLogged = YES;
+            [self appendLog:@"尚未配置 ListenBrainz Token，跳过上报（点 LB 悬浮球配置）" isError:YES];
+            self.lastError = @"未配置 Token";
+            [self updateFloatingButtonAppearance];
+            [self postStateChange];
+        }
+        return;
+    }
+    NSDictionary *item = [self itemForTrack:track playedNow:YES listenedAt:0];
+    NSString *label = [NSString stringWithFormat:@"%@ - %@", track.title, track.artist];
+    __weak typeof(self) weakSelf = self;
+    [self submitListenType:@"playing_now" item:item label:label isSingle:NO enqueueOnFailure:NO completion:^(BOOL ok, NSString *detail) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        if (ok) self.lastError = nil;
+        [self postStateChange];
+    }];
+}
+
+- (void)maybeSubmitCurrentTrack {
+    CodaLBTrackState *cur = self.currentTrack;
+    if (!cur || !cur.confirmed || cur.submitted) return;
+    if (![self isEnabled]) return;
+    if ([self token].length == 0) {
+        if (!cur.missingTokenLogged) {
+            cur.missingTokenLogged = YES;
+            [self appendLog:@"尚未配置 ListenBrainz Token，跳过上报（点 LB 悬浮球配置）" isError:YES];
+            self.lastError = @"未配置 Token";
+            [self updateFloatingButtonAppearance];
+        }
+        return;
+    }
+    double threshold = [self thresholdSecondsForTrack:cur];
+    if (cur.listenedSeconds + 0.25 < threshold) return;
+    cur.submitted = YES;
+    cur.listenedAt = (NSInteger)floor(cur.startedAt);
+    NSString *label = [NSString stringWithFormat:@"%@ - %@", cur.title, cur.artist];
+    [self appendLog:[NSString stringWithFormat:@"达到上报门槛（已听 %.0fs / 门槛 %.0fs），提交 single: %@",
+                     cur.listenedSeconds, threshold, label] isError:NO];
+    NSDictionary *item = [self itemForTrack:cur playedNow:NO listenedAt:cur.listenedAt];
+    __weak typeof(self) weakSelf = self;
+    [self submitListenType:@"single" item:item label:label isSingle:YES enqueueOnFailure:YES completion:^(BOOL ok, NSString *detail) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        if (ok) self.lastError = nil;
+        [self postStateChange];
+    }];
+}
+
+- (NSDictionary *)itemForTrack:(CodaLBTrackState *)track playedNow:(BOOL)playedNow listenedAt:(NSInteger)listenedAt {
+    NSMutableDictionary *additional = [@{
+        @"media_player": @"Coda",
+        @"music_service": @"coda",
+        @"submission_client": kLBClientName,
+        @"submission_client_version": kLBVersion,
+    } mutableCopy];
+    if (track.duration > 0.0) {
+        additional[@"duration"] = @((NSInteger)llround(track.duration));
+    }
+    NSMutableDictionary *metadata = [@{
+        @"artist_name": track.artist.length ? track.artist : @"Unknown artist",
+        @"track_name": track.title.length ? track.title : @"Unknown track",
+        @"additional_info": [additional copy],
+    } mutableCopy];
+    if (track.album.length > 0) metadata[@"release_name"] = track.album;
+    if (playedNow) {
+        return @{@"track_metadata": [metadata copy]};
+    }
+    return @{@"listened_at": @(listenedAt), @"track_metadata": [metadata copy]};
+}
+
+#pragma mark ListenBrainz API
+
+- (void)validateAndSaveToken:(NSString *)rawToken completion:(void (^)(BOOL ok, NSString *message))completion {
+    NSString *token = [rawToken stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (token.length == 0) {
+        if (completion) completion(NO, @"请输入 ListenBrainz User Token。");
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:[kLBAPIBase stringByAppendingString:@"/1/validate-token"]];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"GET";
+    req.timeoutInterval = 15.0;
+    [req setValue:[@"Token " stringByAppendingString:token] forHTTPHeaderField:@"Authorization"];
+    [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [_session dataTaskWithRequest:req
+                                            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+            ? [(NSHTTPURLResponse *)response statusCode] : 0;
+        NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+        id json = nil;
+        if (data) {
+            json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        }
+        BOOL ok = !error && status >= 200 && status < 300 &&
+                  [json isKindOfClass:[NSDictionary class]] &&
+                  [(NSDictionary *)json[@"valid"] boolValue];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) self = weakSelf;
+            if (!self) return;
+            if (ok) {
+                NSString *userName = LBString(json[@"user_name"]);
+                if (!userName.length) userName = @"ListenBrainz";
+                NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+                [d setObject:token forKey:kLBTokenKey];
+                [d setObject:userName forKey:kLBUserNameKey];
+                self.lastError = nil;
+                [self appendLog:[NSString stringWithFormat:@"Token 校验成功，已登录: %@", userName] isError:NO];
+                [self updateFloatingButtonAppearance];
+                [self postStateChange];
+                [self flushPendingQueue];
+                if (completion) completion(YES, [NSString stringWithFormat:@"已登录 ListenBrainz：%@", userName]);
+            } else {
+                NSString *detail;
+                if (error) {
+                    detail = error.localizedDescription;
+                } else if (status == 401) {
+                    detail = @"Token 无效（HTTP 401）";
+                } else {
+                    NSString *trimmed = text.length > 160 ? [text substringToIndex:160] : text;
+                    detail = [NSString stringWithFormat:@"HTTP %ld %@", (long)status, trimmed ?: @""];
+                }
+                self.lastError = detail;
+                [self appendLog:[NSString stringWithFormat:@"Token 校验失败: %@", detail] isError:YES];
+                [self updateFloatingButtonAppearance];
+                [self postStateChange];
+                if (completion) completion(NO, detail);
+            }
+        });
+    }];
+    [task resume];
+}
+
+- (void)submitListenType:(NSString *)type
+                    item:(NSDictionary *)item
+                   label:(NSString *)label
+                isSingle:(BOOL)isSingle
+       enqueueOnFailure:(BOOL)enqueueOnFailure
+              completion:(void (^)(BOOL ok, NSString *detail))completion {
+    NSString *token = [self token];
+    if (token.length == 0) {
+        if (completion) completion(NO, @"缺少 Token");
+        return;
+    }
+    NSDictionary *body = @{@"listen_type": type, @"payload": @[item]};
+    NSError *jsonErr = nil;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:body options:0 error:&jsonErr];
+    if (!json) {
+        NSString *detail = jsonErr.localizedDescription ?: @"JSON 编码失败";
+        [self appendLog:[NSString stringWithFormat:@"构造 %@ 请求失败: %@", type, detail] isError:YES];
+        if (completion) completion(NO, detail);
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:[kLBAPIBase stringByAppendingString:@"/1/submit-listens"]];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 15.0;
+    [req setValue:[@"Token " stringByAppendingString:token] forHTTPHeaderField:@"Authorization"];
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    req.HTTPBody = json;
+
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [_session dataTaskWithRequest:req
+                                            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+            ? [(NSHTTPURLResponse *)response statusCode] : 0;
+        NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) self = weakSelf;
+            if (!self) return;
+            BOOL ok = !error && status >= 200 && status < 300;
+            if (ok) {
+                [self appendLog:[NSString stringWithFormat:@"%@ 成功 (HTTP %ld): %@", type, (long)status, label] isError:NO];
+                self.lastError = nil;
+                if (completion) completion(YES, nil);
+            } else {
+                NSString *detail;
+                if (error) {
+                    detail = error.localizedDescription ?: @"网络错误";
+                } else {
+                    NSString *trimmed = text.length > 180 ? [text substringToIndex:180] : text;
+                    detail = [NSString stringWithFormat:@"HTTP %ld %@", (long)status, trimmed ?: @""];
+                }
+                [self appendLog:[NSString stringWithFormat:@"%@ 失败: %@ | %@", type, label, detail] isError:YES];
+                self.lastError = detail;
+                if (enqueueOnFailure && isSingle) {
+                    [self enqueuePendingItem:item label:label];
+                }
+                if (completion) completion(NO, detail);
+            }
+            [self postStateChange];
+        });
+    }];
+    [task resume];
+}
+
+- (void)enqueuePendingItem:(NSDictionary *)item label:(NSString *)label {
+    if (!item) return;
+    if (_pendingQueue.count >= kLBMaxPending) {
+        [_pendingQueue removeObjectAtIndex:0];
+    }
+    [_pendingQueue addObject:item];
+    [[NSUserDefaults standardUserDefaults] setObject:[_pendingQueue copy] forKey:kLBPendingKey];
+    [self appendLog:[NSString stringWithFormat:@"已加入待重试队列（%lu 条）: %@", (unsigned long)_pendingQueue.count, label] isError:NO];
+}
+
+- (NSString *)labelForPendingItem:(NSDictionary *)item {
+    NSDictionary *md = [item[@"track_metadata"] isKindOfClass:[NSDictionary class]] ? item[@"track_metadata"] : nil;
+    NSString *title = LBString(md[@"track_name"]);
+    NSString *artist = LBString(md[@"artist_name"]);
+    if (!title.length) return @"待重试记录";
+    return [NSString stringWithFormat:@"%@ - %@", title, artist];
+}
+
+- (void)flushPendingQueue {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self flushPendingQueue]; });
+        return;
+    }
+    if (_flushingPending || _pendingQueue.count == 0) return;
+    if ([self token].length == 0) return;
+    NSDictionary *item = _pendingQueue.firstObject;
+    NSString *label = [self labelForPendingItem:item];
+    _flushingPending = YES;
+    _lastFlushAttempt = LBNow();
+    __weak typeof(self) weakSelf = self;
+    [self submitListenType:@"single"
+                       item:item
+                      label:label
+                   isSingle:NO
+          enqueueOnFailure:NO
+                 completion:^(BOOL ok, NSString *detail) {
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        self->_flushingPending = NO;
+        if (ok && self->_pendingQueue.count > 0) {
+            [self->_pendingQueue removeObjectAtIndex:0];
+            [[NSUserDefaults standardUserDefaults] setObject:[self->_pendingQueue copy] forKey:kLBPendingKey];
+            [self appendLog:[NSString stringWithFormat:@"待重试队列剩余 %lu 条", (unsigned long)self->_pendingQueue.count] isError:NO];
+            dispatch_async(dispatch_get_main_queue(), ^{ [self flushPendingQueue]; });
+        } else {
+            self->_lastFlushAttempt = LBNow();
+        }
+    }];
+}
+
+#pragma mark Status
+
+- (NSString *)statusText {
+    if (![NSThread isMainThread]) {
+        __block NSString *text = nil;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            text = [[CodaLBManager shared] statusText];
+        });
+        return text ?: @"";
+    }
+    NSMutableString *s = [NSMutableString string];
+    NSString *token = [self token];
+    if (token.length == 0) {
+        [s appendString:@"账号：未配置 Token\n"];
+    } else if ([self userName].length > 0) {
+        [s appendFormat:@"账号：%@\n", [self userName]];
+    } else {
+        [s appendString:@"账号：已保存 Token\n"];
+    }
+    if (![self isEnabled]) {
+        [s appendString:@"自动上报：已关闭"];
+    } else {
+        CodaLBTrackState *cur = self.currentTrack;
+        if (!cur) {
+            [s appendString:@"播放：暂未检测到播放"];
+        } else if (!cur.confirmed) {
+            [s appendFormat:@"播放：检测到「%@ - %@」，等待真实播放…", cur.title, cur.artist];
+        } else {
+            double threshold = [self thresholdSecondsForTrack:cur];
+            [s appendFormat:@"正在播放：%@ - %@\n已听 %.0fs / 门槛 %.0fs%@",
+             cur.title, cur.artist, cur.listenedSeconds, threshold,
+             cur.submitted ? @"（已提交）" : @""];
+            if (cur.listenedSeconds < threshold && !cur.submitted) {
+                [s appendFormat:@"\n距离上报还差 %.0fs", MAX(0.0, threshold - cur.listenedSeconds)];
+            }
+        }
+    }
+    if (self.lastError.length > 0) {
+        [s appendFormat:@"\n最近错误：%@", self.lastError];
+    }
+    return s;
+}
+
+@end
+
+#pragma mark - Swizzle + constructor
+
+static void CodaLBSetNowPlayingInfo(id self, SEL _cmd, NSDictionary *info) {
+    if (gOrigSetNowPlayingInfo) {
+        ((void (*)(id, SEL, id))gOrigSetNowPlayingInfo)(self, _cmd, info);
+    }
+    NSDictionary *copy = [info isKindOfClass:[NSDictionary class]] ? [info copy] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[CodaLBManager shared] observeInfo:copy];
+    });
+}
+
+static void CodaLBInstallNowPlayingSwizzle(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = NSClassFromString(@"MPNowPlayingInfoCenter");
+        SEL sel = NSSelectorFromString(@"setNowPlayingInfo:");
+        Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+        if (m) {
+            gOrigSetNowPlayingInfo = (void *)method_getImplementation(m);
+            method_setImplementation(m, (IMP)CodaLBSetNowPlayingInfo);
+            NSLog(@"[CodaLB] MPNowPlayingInfoCenter setNowPlayingInfo: swizzled");
+        } else {
+            NSLog(@"[CodaLB] WARNING: setNowPlayingInfo: not found; falling back to 1s polling");
+        }
+    });
+}
+
+__attribute__((constructor)) static void CodaLBInit(void) {
+    @autoreleasepool {
+        NSString *exeName = [[NSProcessInfo processInfo] processName];
+        if (![exeName isEqualToString:@"CodaIOS"]) {
+            return;
+        }
+        CodaLBInstallNowPlayingSwizzle();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[CodaLBManager shared] start];
+        });
+    }
+}

@@ -1,0 +1,38 @@
+name: Build CodaListenBrainz dylib
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun -sdk iphoneos clang --version
+
+      - name: Build dylib (arm64, min iOS 16.0)
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -dynamiclib \
+            -install_name @executable_path/Frameworks/CodaListenBrainz.dylib \
+            -fobjc-arc -O2 -Wall \
+            -o CodaListenBrainz.dylib src/CodaListenBrainz.m \
+            -framework UIKit -framework Foundation \
+            -framework MediaPlayer -framework QuartzCore
+          file CodaListenBrainz.dylib
+          otool -L CodaListenBrainz.dylib
+          otool -l CodaListenBrainz.dylib | grep -A2 LC_ID_DYLIB
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodaListenBrainz-dylib
+          path: CodaListenBrainz.dylib
+          retention-days: 30
