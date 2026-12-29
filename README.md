@@ -11,7 +11,7 @@
 - 防冷启动残留：前台冷启动时只有看到 `elapsedPlaybackTime` 真正前进后才认为开始播放，避免把上次残留的 NowPlaying 信息误报。
 - 后台播放支持（v1.1.0）：应用在后台时若 NowPlaying 的播放速率 `rate > 0`，即使 `elapsedPlaybackTime` 暂未推进也判定为开始播放；已听时长改按墙钟时间累计，并在切歌/暂停/清空时补记上次回调到当前的时间，后台自动切歌也能正常提交 `playing_now` 和 `single`。
 - 离线失败的单条记录进入待重试队列（最多 80 条），联网/重启/回到前台/登录成功时自动重试。
-- 屏幕右侧有一个可拖动的 **LB** 悬浮球，点开设置面板：
+- 屏幕右侧有一个可拖动的 **ListenBrainz 图标**悬浮球（白底圆形，内为官方紫/橙双色标记，右下角小圆点表示状态：灰=未配置、粉=已配置、红=最近请求失败），点开设置面板：
   - 粘贴 ListenBrainz User Token 并在线校验保存；
   - 开关自动上报、`playing_now`、调试日志、显示悬浮球；
   - 修改上报门槛百分比；
@@ -51,7 +51,7 @@ python3 inject/inject_lb.py 官方Coda.ipa 输出.ipa CodaListenBrainz.dylib \
 
 ## 使用
 
-1. 打开 Coda，点击右侧悬浮的 **LB** 小圆球，或者进入 Coda 的「设置」页点左上角 **ListenBrainz**。
+1. 打开 Coda，点击右侧悬浮的 **ListenBrainz 图标**小圆球，或者进入 Coda 的「设置」页点左上角 **ListenBrainz**。
 2. 粘贴 ListenBrainz User Token（`listenbrainz.org/settings` 的 User token 一栏），点「校验并保存 Token」。
 3. 播放任意平台的歌曲：
    - 日志出现 `检测到曲目` → `▶ 开始播放`，随后 `playing_now 成功`；

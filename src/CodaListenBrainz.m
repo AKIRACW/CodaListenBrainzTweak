@@ -16,8 +16,9 @@
 //    - Sends playing_now on real playback start and submits a single listen
 //      once the threshold (min(duration * percent, 240s)) is reached, or
 //      queues it for retry if offline.
-//    - Adds a small draggable "LB" floating button in a passthrough UIWindow;
-//      tap it to configure token/options and view/copy/clear logs.
+//    - Adds a small draggable ListenBrainz-logo floating button in a
+//      passthrough UIWindow; tap it to configure token/options and
+//      view/copy/clear logs.
 //
 
 #import <UIKit/UIKit.h>
@@ -27,7 +28,7 @@
 #import <objc/runtime.h>
 #import <math.h>
 
-static NSString * const kLBVersion = @"1.2.0";
+static NSString * const kLBVersion = @"1.3.0";
 static NSString * const kLBClientName = @"coda-listenbrainz-tweak";
 
 static NSString * const kLBTokenKey = @"CodaLBToken";
@@ -112,6 +113,7 @@ static double LBNow(void) {
 @property (nonatomic, copy) void (^onMoved)(CGPoint center);
 @property (nonatomic, strong) UIPanGestureRecognizer *pan;
 @property (nonatomic) CGPoint dragStartCenter;
+@property (nonatomic, strong) UIColor *statusColor;
 @end
 
 @implementation CodaLBFloatingButton
@@ -119,15 +121,16 @@ static double LBNow(void) {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor colorWithWhite:0.45 alpha:1.0];
-        [self setTitle:@"LB" forState:UIControlStateNormal];
-        [self setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        self.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightHeavy];
+        self.backgroundColor = [UIColor whiteColor];
+        self.statusColor = [UIColor colorWithWhite:0.55 alpha:1.0];
         self.layer.cornerRadius = 21.0;
         self.layer.shadowColor = [UIColor blackColor].CGColor;
         self.layer.shadowOpacity = 0.28;
         self.layer.shadowRadius = 6.0;
         self.layer.shadowOffset = CGSizeMake(0, 2);
+        self.accessibilityLabel = @"ListenBrainz";
+        self.accessibilityHint = @"打开 ListenBrainz 播放上报设置";
+        self.accessibilityTraits = UIAccessibilityTraitButton;
         [self addTarget:self action:@selector(handleTap) forControlEvents:UIControlEventTouchUpInside];
 
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
@@ -137,6 +140,63 @@ static double LBNow(void) {
         self.pan = pan;
     }
     return self;
+}
+
+- (void)setStatusColor:(UIColor *)statusColor {
+    _statusColor = statusColor;
+    [self setNeedsDisplay];
+}
+
+- (void)drawRect:(CGRect)rect {
+    [super drawRect:rect];
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    // Official ListenBrainz mark (MetaBrainz logo, viewBox 27x30):
+    // left half #353070, right half #eb743b.
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    CGFloat iconW = 21.0;
+    CGFloat iconH = iconW * 30.0 / 27.0;
+    CGFloat ox = (w - iconW) / 2.0;
+    CGFloat oy = (h - iconH) / 2.0;
+    CGFloat sx = iconW / 27.0;
+    CGFloat sy = iconH / 30.0;
+
+    CGContextSaveGState(ctx);
+    // Clip to the circle so the mark never leaks outside the pill.
+    UIBezierPath *clip = [UIBezierPath bezierPathWithOvalInRect:self.bounds];
+    [clip addClip];
+
+    UIBezierPath *left = [UIBezierPath bezierPath];
+    [left moveToPoint:CGPointMake(ox + 13.0 * sx, oy + 1.0 * sy)];
+    [left addLineToPoint:CGPointMake(ox + 1.0 * sx, oy + 8.0 * sy)];
+    [left addLineToPoint:CGPointMake(ox + 1.0 * sx, oy + 22.0 * sy)];
+    [left addLineToPoint:CGPointMake(ox + 13.0 * sx, oy + 29.0 * sy)];
+    [left closePath];
+    [[UIColor colorWithRed:0x35 / 255.0 green:0x30 / 255.0 blue:0x70 / 255.0 alpha:1.0] setFill];
+    [left fill];
+
+    UIBezierPath *right = [UIBezierPath bezierPath];
+    [right moveToPoint:CGPointMake(ox + 14.0 * sx, oy + 1.0 * sy)];
+    [right addLineToPoint:CGPointMake(ox + 26.0 * sx, oy + 8.0 * sy)];
+    [right addLineToPoint:CGPointMake(ox + 26.0 * sx, oy + 22.0 * sy)];
+    [right addLineToPoint:CGPointMake(ox + 14.0 * sx, oy + 29.0 * sy)];
+    [right closePath];
+    [[UIColor colorWithRed:0xeb / 255.0 green:0x74 / 255.0 blue:0x3b / 255.0 alpha:1.0] setFill];
+    [right fill];
+    CGContextRestoreGState(ctx);
+
+    // Small status dot at the bottom-right: gray = not configured,
+    // pink = configured, red = last request failed.
+    CGFloat dotSize = 9.0;
+    CGRect dotRect = CGRectMake(w - 17.5, h - 17.5, dotSize, dotSize);
+    UIBezierPath *dot = [UIBezierPath bezierPathWithOvalInRect:dotRect];
+    [[UIColor whiteColor] setFill];
+    [dot fill];
+    UIBezierPath *inner = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(dotRect, 1.5, 1.5)];
+    [(self.statusColor ?: [UIColor grayColor]) setFill];
+    [inner fill];
 }
 
 - (void)handleTap {
@@ -988,12 +1048,14 @@ static double LBNow(void) {
     CodaLBFloatingButton *btn = self.overlayWindow.button;
     if (!btn) return;
     if ([self token].length == 0) {
-        btn.backgroundColor = [UIColor colorWithWhite:0.45 alpha:1.0];
+        btn.statusColor = [UIColor colorWithWhite:0.55 alpha:1.0];
     } else if (self.lastError.length > 0) {
-        btn.backgroundColor = [UIColor systemRedColor];
+        btn.statusColor = [UIColor systemRedColor];
     } else {
-        btn.backgroundColor = [UIColor colorWithRed:0.949 green:0.302 blue:0.620 alpha:1.0];
+        btn.statusColor = [UIColor colorWithRed:0.949 green:0.302 blue:0.620 alpha:1.0];
     }
+    btn.alpha = [self token].length == 0 ? 0.82 : 1.0;
+    [btn setNeedsDisplay];
 }
 
 - (void)updateFloatingButtonVisibility {
