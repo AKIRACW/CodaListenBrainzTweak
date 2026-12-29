@@ -32,11 +32,11 @@
   - **Genre Activity**：流派环形图（记录含流派标签时展示）；
   - **Recent Listens**：最近收听列表。
   - **图片策略**：刷新时优先读取 Coda 本机缓存（`Application Support/.../playback-history.json`、`ListeningLog/*.json` 中的专辑封面 URL，再去 `Library/Caches/<bundle>/images/` 按 Coda ImageCache 的 MD5 文件读取）；Coda 中没有的封面优先使用 ListenBrainz 的 `release_mbid`（Cover Art Archive），并按需从 iTunes Search 补全歌手/专辑封面，缓存到插件自己的 `Library/Caches/CodaListenBrainz/artwork/`，再次进入可离线展示。
-  - **默认只展示本地缓存数据**（按范围缓存在 `Library/Caches/CodaListenBrainz/stats-v2-<用户名>-<range>.json`），不会自动联网；点击统计页右上角刷新按钮才会重新分页拉取 ListenBrainz 全量记录（最多 30 页×1000 条）并重算所有范围。
+  - **默认只展示本地缓存数据**（按范围缓存在 `Library/Caches/CodaListenBrainz/stats-v2-<用户名>-<range>.json`，并会自动读取 v1.6.0 旧缓存字段做兼容展示），不会自动联网；点击统计页右上角刷新按钮才会重新分页拉取 ListenBrainz 全量记录（最多 30 页×1000 条）并重算所有范围。
 
 ## 编译
 
-GitHub Actions（`.github/workflows/build.yml`）使用 `macos-15` 编译 arm64 / 最低 iOS 16.0 的 dylib，产物 `CodaListenBrainz.dylib`：纯 Swift 源码 `src/CodaListenBrainzManager.swift`（运行时管理器/NowPlaying hook/液体玻璃悬浮球/三指长按）与 `src/CodaListenBrainzSwift.swift`（SwiftUI 设置页/日志/收听洞察）由 `swiftc -emit-library` 一次性编译链接，`src/CodaLBInit.s` 提供 `__DATA,__mod_init_func` 加载入口（无 Objective-C 代码）；链接 UIKit / SwiftUI / Foundation / MediaPlayer / QuartzCore / CoreGraphics / CryptoKit。Actions 只构建并上传 dylib，不打包 IPA；`inject/` 下的注入脚本仅作为可选工具保留。
+GitHub Actions（`.github/workflows/build.yml`）使用 `macos-15-intel` 编译 arm64 / 最低 iOS 16.0 的 dylib，产物 `CodaListenBrainz.dylib`：纯 Swift 源码 `src/CodaListenBrainzManager.swift`（运行时管理器/NowPlaying hook/液体玻璃悬浮球/三指长按）与 `src/CodaListenBrainzSwift.swift`（SwiftUI 设置页/日志/收听洞察）由 `swiftc -emit-library` 一次性编译链接，`src/CodaLBInit.s` 把加载入口指针写入 `__DATA,__mod_init_func`（新链接器会归并到 `__TEXT,__init_offsets`，无 Objective-C 代码）；链接 UIKit / SwiftUI / Foundation / MediaPlayer / QuartzCore / CoreGraphics / CryptoKit。Actions 只构建并上传 dylib，不打包 IPA；`inject/` 下的注入脚本仅作为可选工具保留。
 
 ## 下载
 
