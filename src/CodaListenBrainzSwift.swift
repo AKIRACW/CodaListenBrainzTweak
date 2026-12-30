@@ -142,7 +142,8 @@ private func lbListenTime(_ ts: Int) -> String {
 /// Loads Coda's local cover first, then ListenBrainz metadata/Cover Art Archive,
 /// and finally falls back to the iTunes artwork search.
 func lbLoadFloatingCover(track: String, artist: String, album: String,
-                         completion: @escaping (UIImage?) -> Void) {
+                         bypassNegativeCache: Bool = false,
+                         completion: @escaping (UIImage?, String) -> Void) {
     let cleanTrack = track.trimmingCharacters(in: .whitespacesAndNewlines)
     let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
     let cleanAlbum = album.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -151,16 +152,25 @@ func lbLoadFloatingCover(track: String, artist: String, album: String,
     let token = LBManager.token
     _ = Task.detached(priority: .utility) {
         var image: UIImage?
+        var source = "无"
+        // On a retry, re-scan Coda's local cache in the background: the
+        // cover file for the currently playing track often lands on disk
+        // after playback starts, so a later attempt can hit it locally.
+        if bypassNegativeCache { CodaLocalArtwork.shared.reload() }
         if let path = CodaLocalArtwork.shared.localCover(track: cleanTrack, artist: cleanArtist, album: cleanAlbum) {
             image = lbDownsampledImage(atPath: path)
+            if image != nil { source = "Coda 本机缓存" }
         }
         if image == nil, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            image = await LBArtworkLoader.shared.load(source: nil, fallbackQuery: query, kind: kind,
-                                                      artist: cleanArtist, release: cleanAlbum, track: cleanTrack,
-                                                      token: token)
+            let loaded = await LBArtworkLoader.shared.loadWithSource(
+                source: nil, fallbackQuery: query, kind: kind,
+                artist: cleanArtist, release: cleanAlbum, track: cleanTrack,
+                token: token, bypassNegativeCache: bypassNegativeCache)
+            image = loaded.0
+            source = loaded.1
         }
         DispatchQueue.main.async {
-            completion(image)
+            completion(image, source)
         }
     }
 }
@@ -1399,7 +1409,7 @@ private actor LBArtworkLoader {
         cache.totalCostLimit = 32 * 1024 * 1024
         return cache
     }()
-    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    private var inFlight: [String: Task<(UIImage?, String), Never>] = [:]
     private var negativeCache: [String: Date] = [:]
     private let session: URLSession
     private let directory: URL
@@ -1536,14 +1546,14 @@ private actor LBArtworkLoader {
     /// Resolve MBIDs through ListenBrainz metadata lookup, then fetch the
     /// Cover Art Archive image for the matched release.
     private func listenBrainzCover(artist: String, release: String, recording: String,
-                                   token: String) async -> UIImage? {
+                                   token: String, bypassNegativeCache: Bool = false) async -> UIImage? {
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRelease = release.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRecording = recording.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanArtist.isEmpty, !cleanRecording.isEmpty, !cleanToken.isEmpty else { return nil }
         let key = "lb:\(cleanArtist.lowercased())|\(cleanRelease.lowercased())|\(cleanRecording.lowercased())"
-        if isNegative(key) { return nil }
+        if !bypassNegativeCache && isNegative(key) { return nil }
         if let img = cachedImage(for: key) { return img }
 
         var comps = URLComponents(string: "https://api.listenbrainz.org/1/metadata/lookup/")
@@ -1593,16 +1603,17 @@ private actor LBArtworkLoader {
     }
 
     private func readImage(source: String?, fallbackQuery: String?, kind: LBArtworkKind,
-                           artist: String, release: String, track: String, token: String) async -> UIImage? {
+                           artist: String, release: String, track: String, token: String,
+                           bypassNegativeCache: Bool = false) async -> (UIImage?, String) {
         if let source = source, !source.isEmpty {
             let srcKey = "src:" + source
-            if !isNegative(srcKey) {
-                if let img = cachedImage(for: srcKey) { return img }
+            if bypassNegativeCache || !isNegative(srcKey) {
+                if let img = cachedImage(for: srcKey) { return (img, "封面缓存") }
                 if source.hasPrefix("/") || source.hasPrefix("file://") {
                     let path = source.hasPrefix("file://") ? (URL(string: source)?.path ?? source) : source
                     if let img = lbDownsampledImage(atPath: path) {
                         memorySet(img, for: srcKey)
-                        return img
+                        return (img, "本机文件")
                     }
                 } else if let url = URL(string: source), let scheme = url.scheme?.lowercased(),
                           scheme == "http" || scheme == "https" {
@@ -1616,7 +1627,7 @@ private actor LBArtworkLoader {
                     }
                     if let secureURL = secureURL, let img = await fetchRemoteImage(secureURL) {
                         storeImage(img, for: srcKey)
-                        return img
+                        return (img, "封面 URL")
                     }
                     markNegative(srcKey)
                 }
@@ -1624,29 +1635,37 @@ private actor LBArtworkLoader {
         }
 
         if let img = await listenBrainzCover(artist: artist, release: release,
-                                             recording: track, token: token) {
-            return img
+                                             recording: track, token: token,
+                                             bypassNegativeCache: bypassNegativeCache) {
+            return (img, "ListenBrainz/Cover Art Archive")
         }
 
         guard let query = fallbackQuery, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
+            return (nil, "无可用查询")
         }
         let qkey = "q:\(kind.rawValue):\(query)"
-        if isNegative(qkey) { return nil }
-        if let img = cachedImage(for: qkey) { return img }
+        if !bypassNegativeCache && isNegative(qkey) { return (nil, "负缓存") }
+        if let img = cachedImage(for: qkey) { return (img, "封面缓存") }
         // For artist lookups the query itself is the artist name.
         let expectedArtist = artist.isEmpty && kind == .artist ? query : artist
         if let img = await searchArtwork(query: query, kind: kind, expectedArtist: expectedArtist) {
             storeImage(img, for: qkey)
-            return img
+            return (img, "iTunes Search")
         }
         markNegative(qkey)
-        return nil
+        return (nil, "在线封面链未命中")
     }
 
     func load(source: String?, fallbackQuery: String?, kind: LBArtworkKind,
               artist: String = "", release: String = "", track: String = "",
               token: String = "") async -> UIImage? {
+        await loadWithSource(source: source, fallbackQuery: fallbackQuery, kind: kind,
+                             artist: artist, release: release, track: track, token: token).0
+    }
+
+    func loadWithSource(source: String?, fallbackQuery: String?, kind: LBArtworkKind,
+                        artist: String = "", release: String = "", track: String = "",
+                        token: String = "", bypassNegativeCache: Bool = false) async -> (UIImage?, String) {
         let trimmedSource = (source ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedQuery = (fallbackQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1660,17 +1679,20 @@ private actor LBArtworkLoader {
         } else if !trimmedQuery.isEmpty {
             mergeKey = "q:\(kind.rawValue):\(trimmedQuery)"
         } else {
-            return nil
+            return (nil, "无可用查询")
         }
         if let task = inFlight[mergeKey] {
-            return await task.value
+            let merged = await task.value
+            // A bypassing caller (floating-ball retry) must not be stuck
+            // with a merged failure from an earlier non-bypass attempt.
+            if merged.0 != nil || !bypassNegativeCache { return merged }
         }
-        let task = Task<UIImage?, Never> { [self] in
+        let task = Task<(UIImage?, String), Never> { [self] in
             await self.readImage(source: trimmedSource.isEmpty ? nil : trimmedSource,
                                  fallbackQuery: trimmedQuery.isEmpty ? nil : trimmedQuery,
                                  kind: kind,
                                  artist: cleanArtist, release: cleanRelease, track: cleanTrack,
-                                 token: token)
+                                 token: token, bypassNegativeCache: bypassNegativeCache)
         }
         inFlight[mergeKey] = task
         let result = await task.value
@@ -2702,6 +2724,58 @@ private enum LBAPI {
                               method: "POST", body: body, token: token)
     }
 
+    /// Fill in title/artist/release/cover for items that only carry a
+    /// recording MBID (e.g. feedback entries without track_metadata) via
+    /// one batched POST /1/metadata/recording/ per chunk. Items that
+    /// already have a real title and artist are left untouched; failures
+    /// keep the placeholder instead of dropping the row.
+    static func enrichMissingMetadata(_ items: [LBTrackItem], token: String) async -> [LBTrackItem] {
+        func needsMetadata(_ item: LBTrackItem) -> Bool {
+            !item.recordingMBID.isEmpty &&
+                (item.artist.isEmpty || item.track.isEmpty || item.track.hasPrefix("Recording "))
+        }
+        let mbids = Array(Set(items.filter(needsMetadata).map { $0.recordingMBID.lowercased() }))
+        guard !mbids.isEmpty else { return items }
+        var resolved: [String: LBTrackItem] = [:]
+        for chunkStart in stride(from: 0, to: mbids.count, by: 25) {
+            let chunk = Array(mbids[chunkStart..<min(chunkStart + 25, mbids.count)])
+            guard let root = try? await request(
+                path: "/1/metadata/recording/", method: "POST",
+                body: ["recording_mbids": chunk, "inc": "artist release"],
+                token: token) else { continue }
+            for (mbid, value) in root {
+                guard let dict = value as? [String: Any] else { continue }
+                let recording = dict["recording"] as? [String: Any] ?? [:]
+                let artistDict = dict["artist"] as? [String: Any] ?? [:]
+                let releaseDict = dict["release"] as? [String: Any] ?? [:]
+                let caa = (releaseDict["caa_release_mbid"] as? String) ?? ""
+                let releaseMBID = (releaseDict["mbid"] as? String) ?? ""
+                resolved[mbid.lowercased()] = LBTrackItem(
+                    id: "meta:\(mbid.lowercased())",
+                    track: (recording["name"] as? String) ?? "",
+                    artist: (artistDict["name"] as? String)
+                        ?? (releaseDict["album_artist_name"] as? String) ?? "",
+                    release: (releaseDict["name"] as? String) ?? "",
+                    recordingMBID: mbid,
+                    releaseMBID: releaseMBID,
+                    coverURL: caa.isEmpty ? nil : "https://coverartarchive.org/release/\(caa)/front-250")
+            }
+        }
+        guard !resolved.isEmpty else { return items }
+        return items.map { item in
+            guard needsMetadata(item), let meta = resolved[item.recordingMBID.lowercased()] else {
+                return item
+            }
+            var out = item
+            if !meta.track.isEmpty { out.track = meta.track }
+            if !meta.artist.isEmpty { out.artist = meta.artist }
+            if out.release.isEmpty { out.release = meta.release }
+            if out.releaseMBID.isEmpty { out.releaseMBID = meta.releaseMBID }
+            if out.coverURL == nil { out.coverURL = meta.coverURL }
+            return out
+        }
+    }
+
     static func parsePlaylist(_ raw: [String: Any]) -> LBPlaylistItem? {
         let playlist = raw["playlist"] as? [String: Any] ?? raw
         let identifier = (playlist["identifier"] as? String) ?? ""
@@ -3048,7 +3122,11 @@ private final class LBTasteModel: ObservableObject {
                 path: "/1/feedback/user/\(LBAPI.encodedUser(context.user))/get-feedback",
                 query: [URLQueryItem(name: "score", value: String(score)),
                         URLQueryItem(name: "count", value: "50"),
-                        URLQueryItem(name: "offset", value: String(offset))],
+                        URLQueryItem(name: "offset", value: String(offset)),
+                        // Without metadata=true the API returns only
+                        // recording_mbid/msid/score/created and every row
+                        // degrades to a "Recording <mbid>…" placeholder.
+                        URLQueryItem(name: "metadata", value: "true")],
                 token: context.token)
             guard context.isCurrent else { return }
             totalCount = Int(lbDouble(root["total_count"]))
@@ -3073,7 +3151,9 @@ private final class LBTasteModel: ObservableObject {
                                    listenedAt: Int(lbDouble(entry["created"])),
                                    recordingMSID: msid, recordingMBID: mbid)
             }
-            if reset { items = parsed } else { items.append(contentsOf: parsed) }
+            let enriched = await LBAPI.enrichMissingMetadata(parsed, token: context.token)
+            guard context.isCurrent else { return }
+            if reset { items = enriched } else { items.append(contentsOf: enriched) }
             offset += entries.count
             canLoadMore = offset < totalCount && !entries.isEmpty
         } catch {

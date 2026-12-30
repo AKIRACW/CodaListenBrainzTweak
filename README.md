@@ -74,9 +74,9 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 ## 下载
 
-前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.2.0，arm64，最低 iOS 16.0）。
+前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.2.1，arm64，最低 iOS 16.0）。
 
-v2.2.0 校验信息以 Release 页面为准（发布时附 `CodaListenBrainz.dylib.sha256`）。
+v2.2.1 校验信息以 Release 页面为准（发布时附 `CodaListenBrainz.dylib.sha256`）。
 
 ## 注入与自签
 
@@ -163,6 +163,7 @@ CodaListenBrainzTweak/
 
 | 版本 | 主要变化 |
 | --- | --- |
+| v2.2.1 | 真机反馈修复：Taste 请求补 `metadata=true` 并批量解析缺失元数据（歌名/歌手/专辑/封面不再显示 Recording MBID 占位）；悬浮球封面优先使用 NowPlaying artwork、失败退避重试且不被负缓存毒化、回前台/关设置页补查；修复悬浮球能点击不能拖动（pan shouldBegin 距离门导致识别器整触失败、装饰子视图拦截触摸），拖动与点击按距离区分，tick 看门狗自愈手势/窗口层级 |
 | v2.2.0 | 收听数据拆为 Dashboard 五页（Listens / Stats / Taste / Playlists / Created for You）；Listens 支持 Love/Hate 标记（feedback API，mbid/msid 均可、无标识时 metadata lookup 解析）；Taste/歌单/为你制作只读展示；悬浮黑胶质感优化（更细密沟槽、固定光源斜向高光、边缘透光、投影加强，磨砂玻璃同步提升） |
 | v2.1.3 | 正确性与工程修复：账号隔离（统计缓存、待重试队列等按账号隔离，切换/退出账号不串数据）；上报正确性与待重试队列可靠性修复；调试日志开关真正控制日志记录；收听洞察统计分页与封面缓存修复，统计时间口径统一按设备时区；构建校验加强（`verify_dylib.py` 增加 CPU 类型、最低 iOS 版本、install name、链接库与符号定义校验，`inject_lb.py` 原子输出并校验架构/最低版本、保留符号链接与权限，workflow 固定 action SHA 并收紧权限） |
 | v2.1.2 | 修复播放时唱片不旋转（改用 `UIView.transform` 并补回被系统/窗口隐藏丢弃的动画）；悬浮球调回 64pt；参考半透明光泽唱片重绘黑胶/磨砂玻璃纹理与高光；收听洞察封面缺失时通过 ListenBrainz metadata lookup + Cover Art Archive 补全，仍无封面时在 Album Collage 显示专辑名与歌手 |

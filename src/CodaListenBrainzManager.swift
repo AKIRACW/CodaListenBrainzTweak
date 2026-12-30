@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.2.0"
+let kLBVersion = "2.2.1"
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -145,6 +145,10 @@ private final class LBTrackState {
     var playingNowSent = false
     var submitted = false
     var missingTokenLogged = false
+    /// Cover supplied by Coda through NowPlaying (MPMediaItemPropertyArtwork);
+    /// most reliable floating-ball source, often arrives seconds after the
+    /// track change, so it is kept here and applied whenever it shows up.
+    var artworkImage: UIImage?
 }
 
 // MARK: - Floating vinyl / frosted disc button
@@ -558,6 +562,8 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
 
     private let pan = UIPanGestureRecognizer()
     private var dragStartCenter: CGPoint = .zero
+    private var dragMaxDistance: CGFloat = 0
+    private var suppressTapUntil: Double = 0
     private var statusColor: UIColor = UIColor(white: 0.55, alpha: 1.0)
     private var material: String = ""
     private var spinning = false
@@ -638,10 +644,18 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         addSubview(statusDot)
 
         setMaterial(kLBFloatingMaterialVinyl)
+        disableSubviewInteraction()
 
         pan.addTarget(self, action: #selector(handlePan(_:)))
         pan.delegate = self
-        pan.cancelsTouchesInView = true
+        // Do not cancel the button's own touches: tap vs drag is decided by
+        // drag distance. Cancelling touches (or a shouldBegin distance gate,
+        // which permanently fails the recognizer for that touch when the
+        // first movement is small) made the ball tappable but not draggable.
+        pan.cancelsTouchesInView = false
+        pan.delaysTouchesBegan = false
+        pan.delaysTouchesEnded = false
+        pan.maximumNumberOfTouches = 1
         addGestureRecognizer(pan)
         addTarget(self, action: #selector(handleTap), for: .touchUpInside)
     }
@@ -763,16 +777,43 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         CATransaction.commit()
     }
 
+    /// Decorative subviews (rotator, gloss/sheen overlays, cover, status
+    /// dot) must never intercept touches; the button is the only hit target.
+    private func disableSubviewInteraction() {
+        for sub in subviews {
+            sub.isUserInteractionEnabled = false
+            for nested in sub.subviews { nested.isUserInteractionEnabled = false }
+        }
+    }
+
+    /// Watchdog from the manager tick: re-attach pan / restore flags if
+    /// window re-attach or presentation churn disturbed them.
+    func ensureGestureHealth() {
+        if pan.view !== self {
+            pan.removeFromSuperview()
+            addGestureRecognizer(pan)
+        }
+        pan.isEnabled = true
+        pan.delegate = self
+        isUserInteractionEnabled = true
+        isEnabled = true
+        disableSubviewInteraction()
+    }
+
     @objc private func handleTap() {
+        if Date().timeIntervalSince1970 < suppressTapUntil { return }
         onTap?()
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer === pan {
-            let t = pan.translation(in: superview)
-            return hypot(t.x, t.y) > 5.0
-        }
+        // Always begin: returning false for a small first translation fails
+        // the pan recognizer for the whole touch (tappable, not draggable).
         return true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        return gestureRecognizer === pan
     }
 
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
@@ -780,8 +821,11 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         switch recognizer.state {
         case .began:
             dragStartCenter = center
+            dragMaxDistance = 0
         case .changed:
             let t = recognizer.translation(in: parent)
+            dragMaxDistance = max(dragMaxDistance, hypot(t.x, t.y))
+            guard dragMaxDistance > 6.0 else { return }
             var c = dragStartCenter
             c.x += t.x
             c.y += t.y
@@ -790,8 +834,12 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
             c.x = max(margin + half, min(parent.bounds.width - margin - half, c.x))
             c.y = max(half + 24.0, min(parent.bounds.height - half - 20.0, c.y))
             center = c
-        case .ended, .cancelled:
-            onMoved?(center)
+        case .ended, .cancelled, .failed:
+            if dragMaxDistance > 6.0 {
+                suppressTapUntil = Date().timeIntervalSince1970 + 0.6
+                onMoved?(center)
+            }
+            dragMaxDistance = 0
         default:
             break
         }
@@ -807,7 +855,7 @@ private final class LBOverlayWindow: UIWindow {
         let p = button.convert(point, from: self)
         let hit = button.bounds.insetBy(dx: -10.0, dy: -10.0)
         guard hit.contains(p) else { return nil }
-        return button.hitTest(p, with: event) ?? button
+        return button
     }
 }
 
@@ -858,6 +906,10 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
     private var overlayWindow: LBOverlayWindow?
     private var floatingTrackKey = ""
     private var floatingCoverRequest = 0
+    private var floatingCoverLoaded = false
+    private var floatingCoverInFlight = false
+    private var floatingCoverAttempts = 0
+    private var floatingCoverNextRetryAt: Double = 0
     private var settingsHost: UIViewController?
     private var lastError: String?
     private var timer: Timer?
@@ -1181,9 +1233,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         syncFloatingRecord()
     }
 
-    private func syncFloatingRecord() {
+    private func syncFloatingRecord(forceCoverRetry: Bool = false) {
         if !Thread.isMainThread {
-            DispatchQueue.main.async { [weak self] in self?.syncFloatingRecord() }
+            DispatchQueue.main.async { [weak self] in self?.syncFloatingRecord(forceCoverRetry: forceCoverRetry) }
             return
         }
         guard let btn = overlayWindow?.button else { return }
@@ -1197,19 +1249,64 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             if !floatingTrackKey.isEmpty {
                 floatingTrackKey = ""
                 floatingCoverRequest += 1
+                floatingCoverLoaded = false
+                floatingCoverInFlight = false
+                floatingCoverAttempts = 0
                 btn.setCoverImage(nil)
             }
             return
         }
         let key = "\(track.title)|\(track.artist)|\(track.album)"
-        guard key != floatingTrackKey else { return }
-        floatingTrackKey = key
+        if key != floatingTrackKey {
+            floatingTrackKey = key
+            floatingCoverLoaded = false
+            floatingCoverInFlight = false
+            floatingCoverAttempts = 0
+            floatingCoverNextRetryAt = 0
+            btn.setCoverImage(nil)
+        }
+        if floatingCoverLoaded { return }
+        // NowPlaying artwork may arrive seconds after the track change;
+        // apply it whenever it appears, superseding network lookups.
+        if let artwork = track.artworkImage {
+            floatingCoverRequest += 1
+            floatingCoverInFlight = false
+            floatingCoverLoaded = true
+            btn.setCoverImage(artwork)
+            appendLog("悬浮球封面已更新（来源：NowPlaying）: \(track.title) - \(track.artist)")
+            return
+        }
+        if floatingCoverInFlight { return }
+        let now = lbNow()
+        if forceCoverRetry {
+            floatingCoverAttempts = min(floatingCoverAttempts, 5)
+            floatingCoverNextRetryAt = 0
+        }
+        guard floatingCoverAttempts < 6, now >= floatingCoverNextRetryAt else { return }
+        floatingCoverAttempts += 1
+        let attempt = floatingCoverAttempts
+        floatingCoverInFlight = true
         floatingCoverRequest += 1
         let request = floatingCoverRequest
-        btn.setCoverImage(nil)
-        lbLoadFloatingCover(track: track.title, artist: track.artist, album: track.album) { [weak self] image in
-            guard let self = self, self.floatingCoverRequest == request, self.floatingTrackKey == key else { return }
-            self.overlayWindow?.button?.setCoverImage(image)
+        // Retries bypass the negative cache: a first failure (local index
+        // not ready, cover not yet on disk, transient network) must not
+        // poison the currently playing track for 10 minutes.
+        lbLoadFloatingCover(track: track.title, artist: track.artist, album: track.album,
+                            bypassNegativeCache: attempt > 1) { [weak self] image, source in
+            guard let self = self, self.floatingCoverRequest == request,
+                  self.floatingTrackKey == key else { return }
+            self.floatingCoverInFlight = false
+            if let image = image {
+                self.floatingCoverLoaded = true
+                self.overlayWindow?.button?.setCoverImage(image)
+                self.appendLog("悬浮球封面已更新（来源：\(source)，第 \(attempt) 次尝试）: \(track.title) - \(track.artist)")
+            } else if attempt < 6 {
+                let delay = min(60.0, 3.0 * pow(2.0, Double(attempt - 1)))
+                self.floatingCoverNextRetryAt = lbNow() + delay
+                self.appendLog("悬浮球封面未命中（第 \(attempt) 次，\(Int(delay))s 后重试）: \(track.title) - \(track.artist)")
+            } else {
+                self.appendLog("悬浮球封面多次未命中，暂停重试（切歌/回前台/关设置页时再查）: \(track.title) - \(track.artist)", isError: true)
+            }
         }
     }
 
@@ -1246,6 +1343,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         if started { scheduleTimer(interval: 1.0) }
         ensureOverlay()
         tick()
+        syncFloatingRecord(forceCoverRetry: true)
         flushPendingQueue()
     }
 
@@ -1276,6 +1374,13 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
 
     @objc private func tick() {
         if overlayWindow == nil { ensureOverlay() }
+        if let win = overlayWindow {
+            win.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.statusBar.rawValue + 1.0)
+            if let btn = win.button {
+                if btn.superview == nil { win.rootViewController?.view.addSubview(btn) }
+                btn.ensureGestureHealth()
+            }
+        }
         updateFloatingButtonVisibility()
         clampFloatingPillIfNeeded()
         if UIApplication.shared.applicationState != .background {
@@ -1449,6 +1554,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         settingsHost = nil
         updateFloatingButtonVisibility()
         updateFloatingButtonAppearance()
+        syncFloatingRecord(forceCoverRetry: true)
     }
 
     @objc private func settingsClosedNotification() {
@@ -1688,10 +1794,21 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             if existing.lastRawTitle.isEmpty { existing.lastRawTitle = rawTitle }
             // 身份补全走 5s 节流落盘，避免元数据抖动时高频写 UserDefaults；
             // 确认/提交/进后台时另有 force 落盘兜底。
-            if identityUpdated { persistCurrentTrack(force: false) }
+            if identityUpdated {
+                persistCurrentTrack(force: false)
+                if !floatingCoverLoaded {
+                    floatingTrackKey = ""
+                    floatingCoverNextRetryAt = 0
+                }
+            }
         }
 
         guard let current = cur else { return }
+        if current.artworkImage == nil,
+           let artwork = info[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork,
+           let image = artwork.image(at: CGSize(width: 256, height: 256)) {
+            current.artworkImage = image
+        }
         let ratePlaying = rate > 0.05
         let appState = UIApplication.shared.applicationState
         let inBackground = appState == .background
