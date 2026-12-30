@@ -2,7 +2,7 @@
 
 给 iPhone 版 [Coda](https://github.com/91vrvd/Coda) 用的 **ListenBrainz 播放上报动态库（dylib）**。把 `CodaListenBrainz.dylib` 注入自签 IPA 即可使用，不需要越狱，也不依赖 Coda 的 JS 插件系统；注入方式与 [meizijiu-18/CodaTweak](https://github.com/meizijiu-18/CodaTweak) 相同。
 
-v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI 设置页、可拖拽的液体玻璃悬浮球，以及按 ListenBrainz 统计页风格重做的「收听洞察」页面。
+v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI 设置页、可拖拽的液体玻璃悬浮球，以及按 ListenBrainz 统计页风格重做的「收听洞察」页面；v2.0.1 完成正确性、数据安全、性能与构建验证优化。
 
 ## 功能特性
 
@@ -14,7 +14,8 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 - 兼容锁屏歌词改写 `MPMediaItemPropertyTitle` 的情况：缓存切歌时的真歌名/歌手/专辑，歌词行变化不会误判切歌。
 - 防冷启动残留：前台冷启动时只有看到 `elapsedPlaybackTime` 真正前进后才认为开始播放。
 - 后台播放支持：应用在后台时若 NowPlaying 的 `rate > 0`，即使进度暂未推进也判定为正在播放；已听时长按墙钟累计，后台切歌、暂停、清空都能正确提交。
-- 离线或请求失败的单条记录进入待重试队列（最多 80 条），联网、重启、回到前台或登录成功时自动重试。
+- 离线或可重试失败（网络错误、408、429、5xx）的单条记录进入待重试队列（最多 80 条），联网、重启、回到前台或登录成功时自动重试；重试失败采用 60 秒→最长 600 秒指数退避，4xx 永久拒绝的记录会丢弃并继续后续记录，不再阻塞队列。
+- 切换 ListenBrainz 账号或清除 Token 时自动清空原账号的待重试队列。
 
 ### 入口与悬浮球
 
@@ -25,16 +26,16 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 ### SwiftUI 设置页
 
-- 粘贴 ListenBrainz User Token 并在线校验保存，显示当前登录用户名。
+- 粘贴 ListenBrainz User Token 并在线校验保存，显示当前登录用户名；Token 优先保存在系统 Keychain，失败时回退 UserDefaults，可一键「清除 Token / 退出账号」。
 - 开关自动上报、`playing_now`、调试日志、显示悬浮球。
-- 滑杆调整上报门槛百分比。
-- 查看当前播放、已听秒数、门槛与最近错误。
+- 滑杆调整上报门槛百分比，拖动中只更新预览，松手才提交并记录日志。
+- 查看当前播放、已听秒数、门槛与最近错误；状态区独立刷新，不再每秒重绘整个设置页。
 - 查看、复制、清空最近 300 条调试日志（同时写入 `NSLog`，前缀 `[CodaLB]`）。
 - 全部页面跟随系统浅色/深色外观。
 
 ### 收听洞察（ListenBrainz 统计）
 
-入口：设置页 →「收听数据 → 收听洞察」。支持 **本周 / 本月 / 今年 / 上周 / 上月 / 去年 / 全部** 七个时间范围（对应 ListenBrainz 的 `this_week`、`this_month`、`this_year`、`last_week`、`last_month`、`last_year`、`all_time`），默认本月。
+入口：设置页 →「收听数据 → 收听洞察」。支持 **本周 / 本月 / 今年 / 上周 / 上月 / 去年 / 全部** 七个时间范围（对应 ListenBrainz 的 `this_week`、`this_month`、`this_year`、`last_week`、`last_month`、`last_year`、`all_time`），默认本月。本周/上周按 ListenBrainz 规则以周一为周起点；月度、周度图表使用半开区间，不再多画一天空桶。
 
 页面卡片：
 
@@ -50,18 +51,19 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 数据与图片策略：
 
-- **默认只展示本地缓存**，不自动联网；点击统计页右上角刷新按钮才会重新分页拉取 ListenBrainz 全量记录（最多 30 页 × 1000 条）并重算所有范围。
+- **默认只展示本地缓存**，不自动联网；点击统计页右上角刷新按钮才会重新分页拉取 ListenBrainz 全量记录（最多 100 页 × 1000 条，安全上限 10 万条；超过时页面与缓存会显示截断提示），并在后台线程解析 JSON、重算所有范围。
+- 统计接口遇到 401/403 时会自动回退匿名请求重试；最近收听列表也会使用本地缓存或在线封面。
 - 各范围统计缓存在 `Library/Caches/CodaListenBrainz/stats-v2-<用户名>-<range>.json`，并自动兼容读取 v1.6.0 旧缓存做展示。
-- 封面优先读取 Coda 本机缓存：`Application Support/.../playback-history.json`、`ListeningLog/*.json` 中的专辑封面 URL，再按 Coda ImageCache 的 MD5 文件名规则到 `Library/Caches/<bundle>/images/` 取图；Coda 中没有的优先用 ListenBrainz 的 `release_mbid`（Cover Art Archive），缺图时按需从 iTunes Search 补全，缓存到插件自己的 `Library/Caches/CodaListenBrainz/artwork/`。
+- 封面优先读取 Coda 本机缓存：`Application Support/.../playback-history.json`、`ListeningLog/*.json` 中的专辑封面 URL，再按 Coda ImageCache 的 MD5 文件名规则到 `Library/Caches/<bundle>/images/` 取图；Coda 中没有的优先用 ListenBrainz 的 `release_mbid`（Cover Art Archive），缺图时按需从 iTunes Search 补全，缓存到插件自己的 `Library/Caches/CodaListenBrainz/artwork/`（相同请求合并、失败负缓存 10 分钟、自动清理 30 天前或超过 400 个的旧文件，本地封面索引支持刷新）。
 
 ## 下载
 
-前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.0.0，arm64，最低 iOS 16.0）。
+前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.0.1，arm64，最低 iOS 16.0）。
 
-v2.0.0 校验信息：
+v2.0.1 校验信息：
 
-- SHA-256：`3AC0DA60D404251069A8201D08BB3D717490027DE403A91D2BAFFFC9DD14E1E1`
-- 大小：1,556,960 字节
+- SHA-256：`CBDA5CC77482928F3BE595597952FBD026B8E720CE685712A8F3E944DC7ABB01`
+- 大小：1,662,408 字节
 
 ## 注入与自签
 
@@ -105,9 +107,10 @@ GitHub Actions（`.github/workflows/build.yml`）在 `macos-15-intel` 运行器�
 - `src/CodaListenBrainzManager.swift`：运行时管理器、NowPlaying hook、后台播放统计、ListenBrainz API 与重试队列、液体玻璃悬浮球、三指长按；
 - `src/CodaListenBrainzSwift.swift`：SwiftUI 设置页、日志页与收听洞察统计页；
 - `src/CodaLBInit.s`：纯 Swift 无法直接声明 Mach-O 构造器，由这段汇编把 `_CodaLBInit` 指针写入 `__DATA,__mod_init_func`，新链接器会归并到 `__TEXT,__init_offsets`，dylib 加载时自动启动；
-- 链接框架：UIKit、SwiftUI、Foundation、MediaPlayer、QuartzCore、CoreGraphics、CryptoKit。
+- `scripts/verify_dylib.py`：构建后解析 Mach-O，自动校验 `__TEXT,__init_offsets`（或 `__DATA,__mod_init_func`）确实指向 `_CodaLBInit`，并生成 SHA-256；
+- 链接框架：UIKit、SwiftUI、Foundation、MediaPlayer、QuartzCore、CoreGraphics、CryptoKit、Security。
 
-Actions 只构建并上传 `CodaListenBrainz.dylib`，不打包 IPA；`inject/` 下的注入脚本仅作为可选工具保留。
+Actions 只构建并上传 `CodaListenBrainz.dylib` 与 `.sha256` 校验文件，不打包 IPA；`inject/` 下的注入脚本仅作为可选工具保留。仅修改 `README.md`、`dist/**` 或 `.gitignore` 不会触发构建。
 
 本地改代码后推送到 `main` 即可触发构建，也可在 Actions 页面手动 `workflow_dispatch`。
 
@@ -120,6 +123,7 @@ CodaListenBrainzTweak/
 │  ├─ CodaListenBrainzSwift.swift     # SwiftUI 设置页 / 日志 / 收听洞察
 │  └─ CodaLBInit.s                    # Mach-O 加载入口 stub
 ├─ inject/inject_lb.py                # 可选的 IPA 注入脚本（依赖 lief）
+├─ scripts/verify_dylib.py            # 校验 dylib 构造入口并生成 SHA-256
 ├─ .github/workflows/build.yml        # GitHub Actions 构建 dylib
 ├─ dist/CodaListenBrainz.dylib        # 本地构建产物（不随仓库分发）
 └─ README.md
@@ -138,7 +142,7 @@ CodaListenBrainzTweak/
 
 - 仅对可执行文件名为 `CodaIOS` 的 Coda 生效（与 CodaTweak 相同的判断；改包名不影响）。
 - 需要 iOS 16 及以上；液体玻璃按钮在 iOS 26 及以上使用系统 `UIGlassEffect`，iOS 16–25 使用自定义模糊与高光模拟。
-- Token 保存在 Coda 的 `NSUserDefaults` 中，仅本机使用。
+- Token 优先保存在系统 Keychain，失败时回退 Coda 的 `NSUserDefaults`，仅本机使用；设置页可一键清除 Token 与旧账号待重试队列。
 - 自签 IPA 更新 Coda 后需要重新注入；dylib 只链接公开系统框架、不依赖 Coda 内部 Swift 符号，对 Coda 版本变化相对稳定；收听洞察读取 Coda 本机封面缓存失败时会自动回退到在线封面源。
 - 悬浮球位置会被记住，可拖到屏幕边缘自动吸附。
 
@@ -146,6 +150,7 @@ CodaListenBrainzTweak/
 
 | 版本 | 主要变化 |
 | --- | --- |
+| v2.0.1 | 正确性/数据安全：自然周（周一起始）、图表区间修正、全量分页至 10 万条并提示截断、4xx 永久失败不阻塞重试队列、重试指数退避、Keychain 存 Token、清除 Token/退出账号、401/403 匿名回退、切换账号清队列；性能/体验：后台线程解析与聚合、封面请求合并与缓存清理、本地封面前台刷新、最近收听封面、设置页状态区独立刷新与滑杆松手提交；工程：Mach-O 构造入口自动校验、SHA-256 产物、workflow 路径忽略与废弃 API 清理 |
 | v2.0.0 | 纯 Swift 重写（移除 Objective-C 与菜单注入）；按 ListenBrainz 统计页重做收听洞察，支持 7 个时间范围、本地缓存优先、歌手/专辑图片；兼容 v1.6.0 旧缓存；悬浮球加大到 64pt 并支持拖拽吸边 |
 | v1.6.0 | 尝试运行时 hook 音乐库「更多」菜单（实测菜单项未出现，v2.0.0 已移除） |
 | v1.5.1 | 设置页、收听洞察、日志页与悬浮球适配系统深浅色 |
