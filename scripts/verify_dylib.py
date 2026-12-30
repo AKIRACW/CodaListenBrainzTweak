@@ -561,7 +561,12 @@ def constructor_targets(info):
             # Chained-fixup rebase: bind bit (63) clear, low 36 bits hold
             # the target's offset from the image base.
             if info["chained_fixups"] and not entry & (1 << 63):
+                # DYLD_CHAINED_PTR_64_REBASE: low 36 bits.  ARM64E rebase
+                # uses a 43-bit target; decode both widths so a format
+                # change in the linker does not false-negative here.
                 targets.append(text_vmaddr + (entry & ((1 << 36) - 1)))
+                targets.append(text_vmaddr + (entry & ((1 << 43) - 1)))
+                targets.append(entry & ((1 << 43) - 1))
 
     if init_offsets is None and mod_init is None:
         raise MachOError(

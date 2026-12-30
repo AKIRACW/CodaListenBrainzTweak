@@ -1111,7 +1111,7 @@ private final class CodaLocalArtwork: @unchecked Sendable {
         lock.unlock()
         scanQueue.async { [weak self] in
             guard let self = self else { return }
-            self.install(Self.scanIndex())
+            self.self.install(Self.scanIndex())
             self.finishScan()
         }
     }
@@ -1121,7 +1121,7 @@ private final class CodaLocalArtwork: @unchecked Sendable {
     /// serialized on scanQueue so it cannot race an async reload.
     func reloadSynchronously() {
         scanQueue.sync {
-            install(Self.scanIndex())
+            self.install(Self.scanIndex())
         }
     }
 
@@ -2156,7 +2156,7 @@ private final class CodaLBStatsStore: ObservableObject {
             return LBArtist(name: name, count: count, imageURL: localArt.localArtistCover(name))
         }
 
-        let topAlbums: [LBAlbum] = albumCounts.sorted(by: Self.pairCountOrder)
+        let topAlbums: [LBAlbum] = albumCounts.sorted { Self.pairCountOrder($0, $1) }
             .prefix(10).map { key, count in
                 let release = key.first
                 let artist = key.second
@@ -2168,7 +2168,7 @@ private final class CodaLBStatsStore: ObservableObject {
                                sampleTrack: albumSampleTrack[key])
             }
 
-        let topTracks: [LBTrack] = trackCounts.sorted(by: Self.pairCountOrder)
+        let topTracks: [LBTrack] = trackCounts.sorted { Self.pairCountOrder($0, $1) }
             .prefix(10).map { key, count in
                 let track = key.first
                 let artist = key.second

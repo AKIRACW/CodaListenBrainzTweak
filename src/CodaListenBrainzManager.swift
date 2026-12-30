@@ -2033,14 +2033,15 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
     // 队列条目为包装格式 {"_lb_id": UUID, "item": payload}，UUID 不进入 API payload；
     // 旧版本持久化的是裸 payload item，读取时 normalizedPendingEntry 容错补 UUID。
     private static func normalizedPendingEntry(_ entry: [String: Any]) -> [String: Any] {
-        if entry["item"] is [String: Any] {
+        if entry["item"] as? [String: Any] != nil {
             var copy = entry
             if lbString(copy["_lb_id"]).isEmpty {
                 copy["_lb_id"] = UUID().uuidString
             }
             return copy
         }
-        return ["_lb_id": UUID().uuidString, "item": entry]
+        let wrapped: [String: Any] = ["_lb_id": UUID().uuidString, "item": entry]
+        return wrapped
     }
 
     private static func pendingEntryID(_ entry: [String: Any]) -> String {
@@ -2064,7 +2065,8 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                 return
             }
         }
-        pendingQueue.append(["_lb_id": UUID().uuidString, "item": item])
+        let wrapped: [String: Any] = ["_lb_id": UUID().uuidString, "item": item]
+        pendingQueue.append(wrapped)
         UserDefaults.standard.set(pendingQueue, forKey: kLBPendingKey)
         appendLog("已加入待重试队列（\(pendingQueue.count) 条）: \(label)")
     }
@@ -2202,7 +2204,7 @@ private func lbInstallNowPlayingSwizzle() {
         gSwizzleLock.unlock()
         DispatchQueue.main.asyncAfter(deadline: .now() + kLBSwizzleCoalesceInterval) {
             gSwizzleLock.lock()
-            let latest = gHasPendingNowPlayingInfo ? gPendingNowPlayingInfo : nil
+            let latest: [String: Any]? = gHasPendingNowPlayingInfo ? gPendingNowPlayingInfo : nil
             gPendingNowPlayingInfo = nil
             gHasPendingNowPlayingInfo = false
             gNowPlayingDispatchScheduled = false
