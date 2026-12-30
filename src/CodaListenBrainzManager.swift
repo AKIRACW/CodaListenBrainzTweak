@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.0.1"
+let kLBVersion = "2.1.0"
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -27,6 +27,9 @@ private let kLBPlayingNowKey = "CodaLBPlayingNowEnabled"
 private let kLBThresholdKey = "CodaLBThresholdPercent"
 private let kLBLogEnabledKey = "CodaLBLogEnabled"
 private let kLBShowFloatingButtonKey = "CodaLBShowFloatingButton"
+let kLBFloatingMaterialKey = "CodaLBFloatingMaterial"
+let kLBFloatingMaterialVinyl = "vinyl"
+let kLBFloatingMaterialFrosted = "frosted"
 private let kLBPillCenterXKey = "CodaLBPillCenterX"
 private let kLBPillCenterYKey = "CodaLBPillCenterY"
 private let kLBPendingKey = "CodaLBPendingListens"
@@ -128,13 +131,9 @@ private final class LBTrackState {
     var missingTokenLogged = false
 }
 
-// MARK: - Floating glass button
+// MARK: - Floating vinyl / frosted disc button
 
-private final class LBGlassIconView: UIView {
-    var statusColor: UIColor = UIColor(white: 0.55, alpha: 1.0) {
-        didSet { setNeedsDisplay() }
-    }
-
+private final class LBVinylSurfaceView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
@@ -147,47 +146,163 @@ private final class LBGlassIconView: UIView {
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        let w = bounds.width
-        let h = bounds.height
-        let iconW: CGFloat = 28.0
-        let iconH = iconW * 30.0 / 27.0
-        let ox = (w - iconW) / 2.0
-        let oy = (h - iconH) / 2.0
-        let sx = iconW / 27.0
-        let sy = iconH / 30.0
-
+        let side = min(bounds.width, bounds.height)
+        guard side > 0 else { return }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let radius = side / 2.0
+        let circle = UIBezierPath(ovalIn: CGRect(x: center.x - radius, y: center.y - radius,
+                                                 width: radius * 2.0, height: radius * 2.0))
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: 1.0), blur: 2.5,
-                      color: UIColor(white: 1.0, alpha: 0.55).cgColor)
-        let left = UIBezierPath()
-        left.move(to: CGPoint(x: ox + 13.0 * sx, y: oy + 1.0 * sy))
-        left.addLine(to: CGPoint(x: ox + 1.0 * sx, y: oy + 8.0 * sy))
-        left.addLine(to: CGPoint(x: ox + 1.0 * sx, y: oy + 22.0 * sy))
-        left.addLine(to: CGPoint(x: ox + 13.0 * sx, y: oy + 29.0 * sy))
-        left.close()
-        UIColor(red: 0x35 / 255.0, green: 0x30 / 255.0, blue: 0x70 / 255.0, alpha: 1.0).setFill()
-        left.fill()
+        circle.addClip()
 
-        let right = UIBezierPath()
-        right.move(to: CGPoint(x: ox + 14.0 * sx, y: oy + 1.0 * sy))
-        right.addLine(to: CGPoint(x: ox + 26.0 * sx, y: oy + 8.0 * sy))
-        right.addLine(to: CGPoint(x: ox + 26.0 * sx, y: oy + 22.0 * sy))
-        right.addLine(to: CGPoint(x: ox + 14.0 * sx, y: oy + 29.0 * sy))
-        right.close()
-        UIColor(red: 0xEB / 255.0, green: 0x74 / 255.0, blue: 0x3B / 255.0, alpha: 1.0).setFill()
-        right.fill()
+        let space = CGColorSpaceCreateDeviceRGB()
+        let baseColors = [
+            UIColor(white: 0.21, alpha: 1.0).cgColor,
+            UIColor(white: 0.085, alpha: 1.0).cgColor,
+            UIColor(white: 0.025, alpha: 1.0).cgColor
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: space, colors: baseColors, locations: [0.0, 0.48, 1.0]) {
+            ctx.drawRadialGradient(grad, startCenter: center, startRadius: radius * 0.16,
+                                   endCenter: center, endRadius: radius, options: [.drawsAfterEndLocation])
+        }
+
+        let grooveCount = 28
+        for i in 0..<grooveCount {
+            let t = CGFloat(i) / CGFloat(max(1, grooveCount - 1))
+            let r = radius * (0.53 + 0.445 * t)
+            let ring = UIBezierPath(ovalIn: CGRect(x: center.x - r, y: center.y - r,
+                                                   width: r * 2.0, height: r * 2.0))
+            ring.lineWidth = 0.55
+            if i % 3 == 0 {
+                UIColor(white: 1.0, alpha: 0.21).setStroke()
+            } else if i % 3 == 1 {
+                UIColor(white: 1.0, alpha: 0.09).setStroke()
+            } else {
+                UIColor(white: 0.0, alpha: 0.38).setStroke()
+            }
+            ring.stroke()
+        }
+
+        drawSheen(ctx: ctx, center: center, radius: radius,
+                  startDegrees: -158, endDegrees: -108, alpha: 0.24)
+        drawSheen(ctx: ctx, center: center, radius: radius,
+                  startDegrees: 24, endDegrees: 68, alpha: 0.13)
+
+        let innerHalo = UIBezierPath(ovalIn: CGRect(x: center.x - radius * 0.52, y: center.y - radius * 0.52,
+                                                    width: radius * 1.04, height: radius * 1.04))
+        innerHalo.lineWidth = 1.0
+        UIColor(white: 1.0, alpha: 0.10).setStroke()
+        innerHalo.stroke()
+
+        let rim = UIBezierPath(ovalIn: bounds.insetBy(dx: 0.65, dy: 0.65))
+        rim.lineWidth = 1.15
+        UIColor(white: 1.0, alpha: 0.22).setStroke()
+        rim.stroke()
         ctx.restoreGState()
+    }
 
-        let dotSize: CGFloat = 11.5
-        let dotRect = CGRect(x: w - 22.0, y: h - 22.0, width: dotSize, height: dotSize)
+    private func drawSheen(ctx: CGContext, center: CGPoint, radius: CGFloat,
+                           startDegrees: CGFloat, endDegrees: CGFloat, alpha: CGFloat) {
+        let start = startDegrees * .pi / 180.0
+        let end = endDegrees * .pi / 180.0
+        let wedge = UIBezierPath()
+        wedge.move(to: center)
+        wedge.addArc(withCenter: center, radius: radius * 1.06,
+                     startAngle: start, endAngle: end, clockwise: true)
+        wedge.close()
         ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: 1.0), blur: 2.0,
-                      color: UIColor(white: 0.0, alpha: 0.25).cgColor)
-        UIColor.white.setFill()
-        UIBezierPath(ovalIn: dotRect).fill()
+        wedge.addClip()
+        let colors = [
+            UIColor(white: 1.0, alpha: alpha).cgColor,
+            UIColor(white: 1.0, alpha: 0.0).cgColor
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(grad, start: center,
+                                   end: CGPoint(x: center.x + cos(end) * radius, y: center.y + sin(end) * radius),
+                                   options: [])
+        }
         ctx.restoreGState()
-        statusColor.setFill()
-        UIBezierPath(ovalIn: dotRect.insetBy(dx: 1.8, dy: 1.8)).fill()
+    }
+}
+
+private final class LBFrostedDiscRingsView: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        let side = min(bounds.width, bounds.height)
+        guard side > 0 else { return }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let radius = side / 2.0
+        let count = 18
+        for i in 0..<count {
+            let t = CGFloat(i) / CGFloat(max(1, count - 1))
+            let r = radius * (0.54 + 0.43 * t)
+            let ring = UIBezierPath(ovalIn: CGRect(x: center.x - r, y: center.y - r,
+                                                   width: r * 2.0, height: r * 2.0))
+            ring.lineWidth = 0.6
+            let white: CGFloat = i % 2 == 0 ? 0.13 : 0.05
+            UIColor(white: 1.0, alpha: white).setStroke()
+            ring.stroke()
+        }
+        let rim = UIBezierPath(ovalIn: bounds.insetBy(dx: 0.65, dy: 0.65))
+        rim.lineWidth = 1.1
+        UIColor(white: 1.0, alpha: 0.34).setStroke()
+        rim.stroke()
+        let inner = UIBezierPath(ovalIn: CGRect(x: center.x - radius * 0.50, y: center.y - radius * 0.50,
+                                                width: radius, height: radius))
+        inner.lineWidth = 1.0
+        UIColor(white: 1.0, alpha: 0.20).setStroke()
+        inner.stroke()
+    }
+}
+
+private final class LBDiscPlaceholderView: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        let side = min(bounds.width, bounds.height)
+        guard side > 0 else { return }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let radius = side / 2.0
+        let circle = UIBezierPath(ovalIn: CGRect(x: center.x - radius, y: center.y - radius,
+                                                 width: radius * 2.0, height: radius * 2.0))
+        ctx.saveGState()
+        circle.addClip()
+        let colors = [
+            UIColor(red: 0.93, green: 0.35, blue: 0.42, alpha: 1.0).cgColor,
+            UIColor(red: 0.52, green: 0.24, blue: 0.58, alpha: 1.0).cgColor
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(grad, start: CGPoint(x: center.x - radius, y: center.y - radius),
+                                   end: CGPoint(x: center.x + radius, y: center.y + radius), options: [])
+        }
+        ctx.restoreGState()
+        let cfg = UIImage.SymbolConfiguration(pointSize: side * 0.40, weight: .semibold)
+        if let note = UIImage(systemName: "music.note", withConfiguration: cfg)?
+            .withTintColor(UIColor(white: 1.0, alpha: 0.94), renderingMode: .alwaysOriginal) {
+            let size = note.size
+            note.draw(in: CGRect(x: center.x - size.width / 2.0,
+                                 y: center.y - size.height / 2.0,
+                                 width: size.width, height: size.height))
+        }
     }
 }
 
@@ -264,7 +379,9 @@ private final class LBGlassSheenView: UIView {
 }
 
 private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
-    static let diameter: CGFloat = 64.0
+    static let diameter: CGFloat = 76.0
+    private static let spinDuration: CFTimeInterval = 5.0
+    private static let spinAnimationKey = "lb.disc.spin"
 
     var onTap: (() -> Void)?
     var onMoved: ((CGPoint) -> Void)?
@@ -272,54 +389,81 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     private let pan = UIPanGestureRecognizer()
     private var dragStartCenter: CGPoint = .zero
     private var statusColor: UIColor = UIColor(white: 0.55, alpha: 1.0)
-    private let glassView = UIVisualEffectView()
-    private let tintView = UIView()
-    private let sheenView = LBGlassSheenView()
-    private let iconView = LBGlassIconView()
+    private var material: String = ""
+    private var spinning = false
 
-    private static func liquidGlassEffect() -> UIVisualEffect {
-        if let glassClass = NSClassFromString("UIGlassEffect") as? NSObject.Type {
-            let obj = glassClass.init()
-            if let effect = obj as? UIVisualEffect {
-                if obj.responds(to: NSSelectorFromString("setInteractive:")) {
-                    obj.setValue(true, forKey: "interactive")
-                }
-                return effect
-            }
-        }
-        return UIBlurEffect(style: .systemUltraThinMaterial)
-    }
+    private let glassBackdrop = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+    private let rotator = UIView()
+    private let vinylSurface = LBVinylSurfaceView()
+    private let frostedRings = LBFrostedDiscRingsView()
+    private let sheenView = LBGlassSheenView()
+    private let coverView = UIView()
+    private let coverImageView = UIImageView()
+    private let placeholderView = LBDiscPlaceholderView()
+    private let spindleView = UIView()
+    private let statusDot = UIView()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.26
-        layer.shadowRadius = 11.0
+        layer.shadowOpacity = 0.30
+        layer.shadowRadius = 12.0
         layer.shadowOffset = CGSize(width: 0, height: 5)
         clipsToBounds = false
-        accessibilityLabel = "ListenBrainz"
-        accessibilityHint = "打开 ListenBrainz 播放上报设置"
+        accessibilityLabel = "ListenBrainz 唱片悬浮球"
+        accessibilityHint = "点击打开 ListenBrainz 播放上报设置，可拖动"
         accessibilityTraits = .button
 
-        glassView.effect = Self.liquidGlassEffect()
-        glassView.isUserInteractionEnabled = false
-        glassView.clipsToBounds = true
-        glassView.layer.cornerCurve = .circular
-        let nativeGlass = NSClassFromString("UIGlassEffect") != nil && !(glassView.effect is UIBlurEffect)
-        tintView.backgroundColor = UIColor { traits in
-            let dark = traits.userInterfaceStyle == .dark
-            if dark {
-                return UIColor(red: 0.16, green: 0.20, blue: 0.30, alpha: nativeGlass ? 0.10 : 0.42)
-            }
-            return UIColor(red: 0.90, green: 0.94, blue: 1.0, alpha: nativeGlass ? 0.06 : 0.24)
+        glassBackdrop.isUserInteractionEnabled = false
+        glassBackdrop.clipsToBounds = true
+        glassBackdrop.layer.cornerCurve = .circular
+        glassBackdrop.contentView.backgroundColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(white: 1.0, alpha: 0.10)
+                : UIColor(white: 1.0, alpha: 0.28)
         }
-        tintView.isUserInteractionEnabled = false
-        glassView.contentView.addSubview(tintView)
-        addSubview(glassView)
-        addSubview(sheenView)
-        iconView.statusColor = statusColor
-        addSubview(iconView)
+        addSubview(glassBackdrop)
+
+        rotator.isUserInteractionEnabled = false
+        rotator.backgroundColor = .clear
+        rotator.clipsToBounds = true
+        rotator.layer.cornerCurve = .circular
+        addSubview(rotator)
+
+        rotator.addSubview(vinylSurface)
+        rotator.addSubview(frostedRings)
+        rotator.addSubview(sheenView)
+
+        coverView.backgroundColor = .clear
+        coverView.clipsToBounds = true
+        coverView.layer.borderWidth = 1.0
+        coverView.layer.borderColor = UIColor(white: 1.0, alpha: 0.72).cgColor
+        rotator.addSubview(coverView)
+
+        coverImageView.contentMode = .scaleAspectFill
+        coverImageView.clipsToBounds = true
+        coverImageView.isHidden = true
+        coverView.addSubview(placeholderView)
+        coverView.addSubview(coverImageView)
+
+        spindleView.backgroundColor = UIColor(white: 0.06, alpha: 0.92)
+        spindleView.layer.borderWidth = 0.6
+        spindleView.layer.borderColor = UIColor(white: 1.0, alpha: 0.65).cgColor
+        spindleView.isUserInteractionEnabled = false
+        rotator.addSubview(spindleView)
+
+        statusDot.isUserInteractionEnabled = false
+        statusDot.backgroundColor = statusColor
+        statusDot.layer.borderWidth = 2.0
+        statusDot.layer.borderColor = UIColor.white.cgColor
+        statusDot.layer.shadowColor = UIColor.black.cgColor
+        statusDot.layer.shadowOpacity = 0.25
+        statusDot.layer.shadowRadius = 2.0
+        statusDot.layer.shadowOffset = CGSize(width: 0, height: 1.0)
+        addSubview(statusDot)
+
+        setMaterial(kLBFloatingMaterialVinyl)
 
         pan.addTarget(self, action: #selector(handlePan(_:)))
         pan.delegate = self
@@ -333,18 +477,99 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     override func layoutSubviews() {
         super.layoutSubviews()
         let b = bounds
-        glassView.frame = b
-        tintView.frame = glassView.contentView.bounds
-        sheenView.frame = b
-        iconView.frame = b
-        glassView.layer.cornerRadius = b.width / 2.0
+        let side = min(b.width, b.height)
+        glassBackdrop.frame = b
+        glassBackdrop.layer.cornerRadius = side / 2.0
+        rotator.bounds = b
+        rotator.center = CGPoint(x: b.midX, y: b.midY)
+        rotator.layer.cornerRadius = side / 2.0
+        vinylSurface.frame = rotator.bounds
+        frostedRings.frame = rotator.bounds
+        sheenView.frame = rotator.bounds
+        let coverSide = side * 0.46
+        coverView.frame = CGRect(x: b.midX - coverSide / 2.0, y: b.midY - coverSide / 2.0,
+                                 width: coverSide, height: coverSide)
+        coverView.layer.cornerRadius = coverSide / 2.0
+        coverImageView.frame = coverView.bounds
+        placeholderView.frame = coverView.bounds
+        placeholderView.layer.cornerRadius = coverSide / 2.0
+        let spindleSide: CGFloat = 3.4
+        spindleView.frame = CGRect(x: b.midX - spindleSide / 2.0, y: b.midY - spindleSide / 2.0,
+                                   width: spindleSide, height: spindleSide)
+        spindleView.layer.cornerRadius = spindleSide / 2.0
+        let dotSide: CGFloat = 11.0
+        statusDot.frame = CGRect(x: b.width - dotSide - 3.0, y: b.height - dotSide - 3.0,
+                                 width: dotSide, height: dotSide)
+        statusDot.layer.cornerRadius = dotSide / 2.0
         layer.shadowPath = UIBezierPath(ovalIn: b).cgPath
     }
 
     func updateStatusColor(_ color: UIColor) {
         statusColor = color
-        iconView.statusColor = color
-        setNeedsDisplay()
+        statusDot.backgroundColor = color
+    }
+
+    func setMaterial(_ value: String) {
+        let normalized = value == kLBFloatingMaterialFrosted ? kLBFloatingMaterialFrosted : kLBFloatingMaterialVinyl
+        guard normalized != material else { return }
+        material = normalized
+        let isVinyl = normalized == kLBFloatingMaterialVinyl
+        vinylSurface.isHidden = !isVinyl
+        frostedRings.isHidden = isVinyl
+        sheenView.isHidden = isVinyl
+        glassBackdrop.isHidden = isVinyl
+        coverView.layer.borderWidth = isVinyl ? 1.0 : 1.2
+        coverView.layer.borderColor = isVinyl
+            ? UIColor(white: 1.0, alpha: 0.72).cgColor
+            : UIColor(white: 1.0, alpha: 0.55).cgColor
+        setNeedsLayout()
+    }
+
+    func setCoverImage(_ image: UIImage?) {
+        coverImageView.image = image
+        coverImageView.isHidden = (image == nil)
+        placeholderView.isHidden = (image != nil)
+    }
+
+    func setPlaying(_ playing: Bool) {
+        guard playing != spinning else { return }
+        spinning = playing
+        if playing {
+            startSpin()
+        } else {
+            stopSpin()
+        }
+    }
+
+    private func currentRotationAngle() -> CGFloat {
+        let t = rotator.layer.presentation()?.transform ?? rotator.layer.transform
+        return atan2(CGFloat(t.m21), CGFloat(t.a11))
+    }
+
+    private func startSpin() {
+        let from = currentRotationAngle()
+        rotator.layer.removeAnimation(forKey: Self.spinAnimationKey)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rotator.layer.transform = CATransform3DMakeRotation(from, 0, 0, 1)
+        CATransaction.commit()
+        let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+        anim.fromValue = from
+        anim.toValue = from + CGFloat.pi * 2.0
+        anim.duration = Self.spinDuration
+        anim.repeatCount = .infinity
+        anim.isRemovedOnCompletion = false
+        anim.timingFunction = CAMediaTimingFunction(name: .linear)
+        rotator.layer.add(anim, forKey: Self.spinAnimationKey)
+    }
+
+    private func stopSpin() {
+        let angle = currentRotationAngle()
+        rotator.layer.removeAnimation(forKey: Self.spinAnimationKey)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rotator.layer.transform = CATransform3DMakeRotation(angle, 0, 0, 1)
+        CATransaction.commit()
     }
 
     @objc private func handleTap() {
@@ -428,6 +653,8 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
     private var pendingQueue: [[String: Any]] = []
     private var currentTrack: LBTrackState?
     private var overlayWindow: LBOverlayWindow?
+    private var floatingTrackKey = ""
+    private var floatingCoverRequest = 0
     private weak var settingsHost: UIViewController?
     private var lastError: String?
     private var timer: Timer?
@@ -530,6 +757,23 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
             guard old != newValue else { return }
             appendLog(newValue ? "悬浮球已显示" : "悬浮球已隐藏（三指长按任意位置仍可进入设置）")
             updateFloatingButtonVisibility()
+            postStateChange()
+        }
+    }
+
+    var floatingMaterial: String {
+        get {
+            let raw = UserDefaults.standard.string(forKey: kLBFloatingMaterialKey)
+            return raw == kLBFloatingMaterialFrosted ? kLBFloatingMaterialFrosted : kLBFloatingMaterialVinyl
+        }
+        set {
+            let normalized = newValue == kLBFloatingMaterialFrosted ? kLBFloatingMaterialFrosted : kLBFloatingMaterialVinyl
+            let d = UserDefaults.standard
+            let old = floatingMaterial
+            d.set(normalized, forKey: kLBFloatingMaterialKey)
+            guard old != normalized else { return }
+            appendLog(normalized == kLBFloatingMaterialFrosted ? "悬浮球材质已切换为磨砂玻璃" : "悬浮球材质已切换为黑胶唱片")
+            updateFloatingButtonAppearance()
             postStateChange()
         }
     }
@@ -680,6 +924,37 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
         }
         btn.alpha = token.isEmpty ? 0.82 : 1.0
         btn.setNeedsDisplay()
+        syncFloatingRecord()
+    }
+
+    private func syncFloatingRecord() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.syncFloatingRecord() }
+            return
+        }
+        guard let btn = overlayWindow?.button else { return }
+        btn.setMaterial(floatingMaterial)
+        let cur = currentTrack
+        let playing = (cur?.confirmed ?? false) && ((cur?.lastRate ?? 0.0) > 0.05)
+        btn.setPlaying(playing)
+        guard let track = cur else {
+            if !floatingTrackKey.isEmpty {
+                floatingTrackKey = ""
+                floatingCoverRequest += 1
+                btn.setCoverImage(nil)
+            }
+            return
+        }
+        let key = "\(track.title)|\(track.artist)|\(track.album)"
+        guard key != floatingTrackKey else { return }
+        floatingTrackKey = key
+        floatingCoverRequest += 1
+        let request = floatingCoverRequest
+        btn.setCoverImage(nil)
+        lbLoadFloatingCover(track: track.title, artist: track.artist, album: track.album) { [weak self] image in
+            guard let self = self, self.floatingCoverRequest == request, self.floatingTrackKey == key else { return }
+            self.overlayWindow?.button?.setCoverImage(image)
+        }
     }
 
     private func updateFloatingButtonVisibility() {
@@ -743,6 +1018,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
             checkSettingsDismissed()
         }
         observeInfo(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        syncFloatingRecord()
         let now = lbNow()
         if !pendingQueue.isEmpty && !flushingPending && now - lastFlushAttempt > flushDelay {
             flushPendingQueue()
@@ -795,6 +1071,8 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
         win.button = btn
         win.isHidden = true
         overlayWindow = win
+        floatingTrackKey = ""
+        floatingCoverRequest += 1
         updateFloatingButtonAppearance()
         updateFloatingButtonVisibility()
     }
@@ -1082,6 +1360,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
                 current.lastElapsed = elapsed
                 current.lastObservedAt = now
                 current.lastRate = rate
+                syncFloatingRecord()
             }
             return
         }
@@ -1090,6 +1369,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
         current.lastElapsed = elapsed
         current.lastRate = rate
         maybeSubmitCurrentTrack()
+        syncFloatingRecord()
     }
 
     private func finishCurrentTrack(reason: String) {

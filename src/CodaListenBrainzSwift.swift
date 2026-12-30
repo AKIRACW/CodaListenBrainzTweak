@@ -106,6 +106,28 @@ private func lbListenTime(_ ts: Int) -> String {
     lbShortDateTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
 }
 
+/// Loads Coda's local cover first, then falls back to the iTunes artwork search.
+func lbLoadFloatingCover(track: String, artist: String, album: String,
+                         completion: @escaping (UIImage?) -> Void) {
+    let cleanTrack = track.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanAlbum = album.trimmingCharacters(in: .whitespacesAndNewlines)
+    let query = cleanAlbum.isEmpty ? "\(cleanArtist) \(cleanTrack)" : "\(cleanArtist) \(cleanAlbum)"
+    let kind: LBArtworkKind = cleanAlbum.isEmpty ? .track : .album
+    _ = Task.detached(priority: .utility) {
+        var image: UIImage?
+        if let path = CodaLocalArtwork.shared.localCover(track: cleanTrack, artist: cleanArtist, album: cleanAlbum) {
+            image = UIImage(contentsOfFile: path)
+        }
+        if image == nil, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            image = await LBArtworkLoader.shared.load(source: nil, fallbackQuery: query, kind: kind)
+        }
+        DispatchQueue.main.async {
+            completion(image)
+        }
+    }
+}
+
 // MARK: - ListenBrainz mark
 
 private struct ListenBrainzMarkView: View {
@@ -146,6 +168,7 @@ private final class CodaLBSettingsModel: ObservableObject {
     @Published var playingNowEnabled: Bool = true
     @Published var logEnabled: Bool = true
     @Published var showFloatingButton: Bool = true
+    @Published var floatingMaterial: String = kLBFloatingMaterialVinyl
     @Published var thresholdPercent: Double = 50
     @Published var statusText: String = ""
     @Published var validationMessage: String?
@@ -165,6 +188,7 @@ private final class CodaLBSettingsModel: ObservableObject {
         playingNowEnabled = m.playingNowEnabled
         logEnabled = m.logEnabled
         showFloatingButton = m.showFloatingButton
+        floatingMaterial = m.floatingMaterial
         thresholdPercent = min(100.0, max(1.0, m.thresholdPercent))
         statusText = m.statusText
     }
@@ -205,6 +229,12 @@ private final class CodaLBSettingsModel: ObservableObject {
         let m = LBManager
         m.showFloatingButton = value
         showFloatingButton = value
+    }
+
+    func setFloatingMaterial(_ value: String) {
+        let m = LBManager
+        m.floatingMaterial = value
+        floatingMaterial = m.floatingMaterial
     }
 
     func commitThreshold() {
@@ -427,10 +457,18 @@ struct CodaLBRootView: View {
                 get: { model.showFloatingButton },
                 set: { model.setShowFloatingButton($0) }
             ))
+            Picker("外圈材质", selection: Binding(
+                get: { model.floatingMaterial },
+                set: { model.setFloatingMaterial($0) }
+            )) {
+                Text("黑胶唱片").tag(kLBFloatingMaterialVinyl)
+                Text("磨砂玻璃").tag(kLBFloatingMaterialFrosted)
+            }
+            .pickerStyle(.segmented)
         } header: {
             Text("悬浮球")
         } footer: {
-            Text("关闭悬浮球后，仍可在 Coda 前台任意位置三指长按约 0.8 秒打开本设置。")
+            Text("黑胶唱片：外圈黑胶纹理，中间显示当前专辑封面；磨砂玻璃：外圈毛玻璃质感，同样显示专辑封面。音乐播放时唱片旋转，暂停时停止。关闭悬浮球后，仍可在 Coda 前台任意位置三指长按约 0.8 秒打开本设置。")
         }
     }
 
