@@ -2,7 +2,7 @@
 
 给 iPhone 版 [Coda](https://github.com/91vrvd/Coda) 用的 **ListenBrainz 播放上报动态库（dylib）**。把 `CodaListenBrainz.dylib` 注入自签 IPA 即可使用，不需要越狱，也不依赖 Coda 的 JS 插件系统；注入方式与 [meizijiu-18/CodaTweak](https://github.com/meizijiu-18/CodaTweak) 相同。
 
-v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI 设置页、可拖拽的旋转唱片悬浮球，以及按 ListenBrainz 统计页风格重做的「收听洞察」页面；v2.0.1 完成正确性、数据安全、性能与构建验证优化；v2.1.0 将悬浮球改为可切换黑胶唱片/磨砂玻璃材质的旋转唱片，中间显示当前专辑封面。
+v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI 设置页、可拖拽的旋转唱片悬浮球，以及按 ListenBrainz 统计页风格重做的「收听洞察」页面；v2.0.1 完成正确性、数据安全、性能与构建验证优化；v2.1.0 将悬浮球改为可切换黑胶唱片/磨砂玻璃材质的旋转唱片；v2.1.2 修复播放时唱片旋转、将尺寸调回 64pt、参考半透明光泽唱片重绘纹理，并为缺失封面补充 ListenBrainz 元数据/封面查询及专辑名+歌手文字占位。
 
 ## 功能特性
 
@@ -19,8 +19,8 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 ### 入口与悬浮球
 
-- **旋转唱片悬浮球**：76pt 圆形唱片，中间圆孔区域显示当前播放曲目的专辑封面（优先读取 Coda 本机缓存，缺图时从 iTunes 搜索补全），无封面时显示默认音符唱片标签。
-- **外圈材质可切换**（设置页 → 悬浮球 → 外圈材质）：**黑胶唱片**（深色黑胶盘面、同心沟槽与高光反光）或 **磨砂玻璃**（`UIBlurEffect` 毛玻璃外圈、细环纹与玻璃高光）；音乐播放时唱片持续旋转，暂停或停止时停在当前角度。
+- **旋转唱片悬浮球**：64pt 圆形唱片，中间圆区显示当前曲目封面（优先 Coda 本机缓存，缺图时通过 ListenBrainz 元数据查询/Cover Art Archive 补全，再回退 iTunes 搜索）；无封面时显示默认音符唱片标签。播放时持续旋转，暂停或停止时停在当前角度，从后台/设置页恢复后会自动续转。
+- **外圈材质可切换**（设置页 → 悬浮球 → 外圈材质）：**黑胶唱片**（深色黑胶盘面、密集细沟槽、轨道分隔环与柔和斜向光泽）或 **磨砂玻璃**（`UIBlurEffect` 磨砂外圈、细环纹与玻璃高光），并带 64pt 下更清晰的外圈高光弧。
 - 支持自由拖动、松手吸边和位置记忆，可在设置页关闭。
 - 悬浮球右下角状态点：灰 = 未配置 Token，粉 = 已配置，红 = 最近一次请求失败。
 - **三指长按**：在 Coda 前台任意位置三指长按约 0.8 秒打开 ListenBrainz 设置页。悬浮球关闭时也能用这个方式进入。
@@ -57,16 +57,16 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 - **默认只展示本地缓存**，不自动联网；点击统计页右上角刷新按钮才会重新分页拉取 ListenBrainz 全量记录（最多 100 页 × 1000 条，安全上限 10 万条；超过时页面与缓存会显示截断提示），并在后台线程解析 JSON、重算所有范围。
 - 统计接口遇到 401/403 时会自动回退匿名请求重试；最近收听列表也会使用本地缓存或在线封面。
 - 各范围统计缓存在 `Library/Caches/CodaListenBrainz/stats-v2-<用户名>-<range>.json`，并自动兼容读取 v1.6.0 旧缓存做展示。
-- 封面优先读取 Coda 本机缓存：`Application Support/.../playback-history.json`、`ListeningLog/*.json` 中的专辑封面 URL，再按 Coda ImageCache 的 MD5 文件名规则到 `Library/Caches/<bundle>/images/` 取图；Coda 中没有的优先用 ListenBrainz 的 `release_mbid`（Cover Art Archive），缺图时按需从 iTunes Search 补全，缓存到插件自己的 `Library/Caches/CodaListenBrainz/artwork/`（相同请求合并、失败负缓存 10 分钟、自动清理 30 天前或超过 400 个的旧文件，本地封面索引支持刷新）。
+- 封面优先读取 Coda 本机缓存：`Application Support/.../playback-history.json`、`ListeningLog/*.json` 中的专辑封面 URL，再按 Coda ImageCache 的 MD5 文件名规则到 `Library/Caches/<bundle>/images/` 取图；Coda 中没有时先按已有 `release_mbid` 取 Cover Art Archive，缺 MBID 时通过 ListenBrainz `/1/metadata/lookup/` 按歌手/曲目/专辑解析 `release_mbid` 再取封面，仍失败才回退 iTunes Search。Album Collage 等拼贴位仍无封面时显示专辑名和歌手文字。图片缓存到插件自己的 `Library/Caches/CodaListenBrainz/artwork/`（相同请求合并、失败负缓存 10 分钟、自动清理 30 天前或超过 400 个的旧文件，本地封面索引支持刷新）。
 
 ## 下载
 
-前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.1.1，arm64，最低 iOS 16.0）。
+前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.1.2，arm64，最低 iOS 16.0）。
 
-v2.1.1 校验信息：
+v2.1.2 校验信息：
 
-- SHA-256：`2ADA261D084C8D9D5519D8A8B7EC536B75DF7D293B905C97789AB4D3173C06B8`
-- 大小：1,699,056 字节
+- SHA-256：`BD6FAE2B152FE146E0C66F7D7349A911007E3F181D30F63BB52B1285AA86653F`
+- 大小：1,732,976 字节
 
 ## 注入与自签
 
@@ -153,6 +153,7 @@ CodaListenBrainzTweak/
 
 | 版本 | 主要变化 |
 | --- | --- |
+| v2.1.2 | 修复播放时唱片不旋转（改用 `UIView.transform` 并补回被系统/窗口隐藏丢弃的动画）；悬浮球调回 64pt；参考半透明光泽唱片重绘黑胶/磨砂玻璃纹理与高光；收听洞察封面缺失时通过 ListenBrainz metadata lookup + Cover Art Archive 补全，仍无封面时在 Album Collage 显示专辑名与歌手 |
 | v2.1.1 | 修复通过下滑手势关闭 ListenBrainz 设置页后悬浮球不重新显示的问题：强引用设置页控制器、监听自适应弹窗下滑关闭回调并增强关闭状态检测 |
 | v2.1.0 | 悬浮球改为可旋转唱片：黑胶/磨砂玻璃两种外圈材质、中间显示当前专辑封面、播放时旋转暂停时停止；尺寸加大到 76pt，保留拖拽吸边与状态点；设置页新增外圈材质切换 |
 | v2.0.1 | 正确性/数据安全：自然周（周一起始）、图表区间修正、全量分页至 10 万条并提示截断、4xx 永久失败不阻塞重试队列、重试指数退避、Keychain 存 Token、清除 Token/退出账号、401/403 匿名回退、切换账号清队列；性能/体验：后台线程解析与聚合、封面请求合并与缓存清理、本地封面前台刷新、最近收听封面、设置页状态区独立刷新与滑杆松手提交；工程：Mach-O 构造入口自动校验、SHA-256 产物、workflow 路径忽略与废弃 API 清理 |
