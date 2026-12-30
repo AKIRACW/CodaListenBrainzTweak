@@ -74,9 +74,9 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 ## 下载
 
-前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.2.3，arm64，最低 iOS 16.0）。
+前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.2.4，arm64，最低 iOS 16.0）。
 
-v2.2.3 校验信息以 Release 页面为准（发布时附 `CodaListenBrainz.dylib.sha256`）。
+v2.2.4 的 `CodaListenBrainz.dylib` 大小为 2,804,520 字节，SHA-256 为 `de904ec20168cef42764fecabf86b37b1cdd5f3b6416b6e0bd4be7013edd24e4`（Release 页面同时附 `CodaListenBrainz.dylib.sha256` 校验文件）。
 
 ## 注入与自签
 
@@ -163,6 +163,7 @@ CodaListenBrainzTweak/
 
 | 版本 | 主要变化 |
 | --- | --- |
+| v2.2.4 | 歌单分享：歌单详情页（Playlists / Created for You 共用）右上角新增分享按钮；文字分享预览「序号. 歌名 - 歌手 - 专辑」逐行文本（标题含歌单名与曲目数，缺歌手/专辑时省略该段）并一键复制到剪贴板；图片分享生成深蓝品牌长图（歌单名、曲目数/日期/作者、每行序号+封面+歌名/歌手/专辑、底部署名），封面经现有封面链预加载、失败占位不阻塞，预览可缩放，可系统分享，宿主声明相册权限时可直接保存到相册（未声明则不显示保存按钮、只走系统分享，避免无权限声明请求导致宿主崩溃）；长图上限 80 首并注明，文字分享始终包含全部曲目 |
 | v2.2.3 | 深色模式全面适配：设置页收听数据入口与账号标志瓷砖改深色表面+品牌橙图标（修复深色下白瓷砖刺眼、白图标不可见，标志深色变体提亮）；Stats 图表色板（柱状/堆叠面积/环形/徽章）深色提亮、选中胶囊与更新按钮改深紫底保白字对比度、热力图低值格深色提高不透明度下限、橙色横幅深色加强、封面占位加动态描边、空账号页补语义背景；悬浮球磨砂玻璃环纹/高光按外观适配（浅色改深色描边），自定义绘制视图与 CGColor 描边在系统外观切换时重绘/重解析；设置页 sheet 背景改语义色、无强制外观，已打开页面实时跟随深浅切换 |
 | v2.2.2 | 封面优化：在线封面链改为 ListenBrainz/Cover Art Archive 与 iTunes 并行竞速（先到者胜、取消另一路，负缓存仅在双路失败时写入）；悬浮球取小图（CAA front-250 / iTunes 300×300）、数据页面保持高清，缓存键区分尺寸档位；metadata lookup 结果持久化缓存（上限 2000 条/180 天）跳过重复查询；lookup 带 release 元数据，CAA 增加 release-group 兜底；iTunes 结果增加专辑名相似度校验防同歌手串图；列表封面并发限制为 4 且悬浮球请求优先；本机封面索引启动预热；切歌保留上一首封面交叉淡化（约 0.25s，超时或重试耗尽切回默认唱片标，尊重减少动态效果） |
 | v2.2.1 | 真机反馈修复：Taste 请求补 `metadata=true` 并批量解析缺失元数据（歌名/歌手/专辑/封面不再显示 Recording MBID 占位）；悬浮球封面优先使用 NowPlaying artwork、失败退避重试且不被负缓存毒化、回前台/关设置页补查；修复悬浮球能点击不能拖动（pan shouldBegin 距离门导致识别器整触失败、装饰子视图拦截触摸），拖动与点击按距离区分，tick 看门狗自愈手势/窗口层级 |
