@@ -790,7 +790,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     /// window re-attach or presentation churn disturbed them.
     func ensureGestureHealth() {
         if pan.view !== self {
-            pan.removeFromSuperview()
+            pan.view?.removeGestureRecognizer(pan)
             addGestureRecognizer(pan)
         }
         pan.isEnabled = true
