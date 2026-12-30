@@ -33,6 +33,10 @@ let kLBFloatingMaterialFrosted = "frosted"
 private let kLBPillCenterXKey = "CodaLBPillCenterX"
 private let kLBPillCenterYKey = "CodaLBPillCenterY"
 private let kLBPendingKey = "CodaLBPendingListens"
+private let kLBCurrentTrackKey = "CodaLBCurrentTrackState"
+private let kLBPlayingNowRetryInterval: Double = 30.0
+private let kLBCurrentTrackRestoreMaxAge: Double = 2.0 * 60.0 * 60.0
+private let kLBSwizzleCoalesceInterval: Double = 0.35
 private let kLBLogLinesKey = "CodaLBLogLines"
 
 private let kLBLogChangedNotification = "CodaLBLogDidChangeNotification"
@@ -54,6 +58,12 @@ func lbDouble(_ value: Any?) -> Double {
     if let n = value as? NSNumber { return n.doubleValue }
     if let s = value as? String { return Double(s) ?? 0.0 }
     return 0.0
+}
+
+func lbBool(_ value: Any?) -> Bool {
+    if let b = value as? Bool { return b }
+    if let n = value as? NSNumber { return n.boolValue }
+    return false
 }
 
 private let lbTimeFormatter: DateFormatter = {
@@ -117,6 +127,8 @@ private final class LBTrackState {
     var album = ""
     var lastRawTitle = ""
     var lastLoggedLyricTitle = ""
+    var lastLoggedArtistCorrection = ""
+    var lastLoggedAlbumCorrection = ""
     var duration: Double = 0
     var lastElapsed: Double = 0
     var lastObservedAt: Double = 0
@@ -125,6 +137,9 @@ private final class LBTrackState {
     var lastAdvanceAt: Double = 0
     var listenedSeconds: Double = 0
     var startedAt: Double = 0
+    /// 插件实际确认开始播放的时刻；listened_at 以此为准（见 maybeSubmitCurrentTrack）。
+    var confirmedAt: Double = 0
+    var lastPlayingNowAttemptAt: Double = 0
     var listenedAt: Int = 0
     var confirmed = false
     var playingNowSent = false
@@ -738,6 +753,12 @@ private var gOrigSetNowPlayingInfo: SetNowPlayingInfoIMP?
 private var gSwizzledSetNowPlayingInfoIMP: SetNowPlayingInfoIMP?
 private var gSwizzleInstalled = false
 private var gHasSeenPlayback = false
+// swizzle 合并节流状态：setNowPlayingInfo: 可能被高频调用（进度/歌词刷新），
+// 只保留最新一份 info，0.35s 窗口内合并为一次主线程 observeInfo。
+private let gSwizzleLock = NSLock()
+private var gPendingNowPlayingInfo: [String: Any]?
+private var gHasPendingNowPlayingInfo = false
+private var gNowPlayingDispatchScheduled = false
 
 // MARK: - Manager
 
@@ -753,8 +774,13 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
     private var lastFlushAttempt: Double = 0
     private var flushFailures = 0
     private var flushDelay: Double = 60.0
-    private var pendingGeneration = 0
+    private let tokenLock = NSLock()
     private var cachedToken: String?
+    private var _tokenStoredInsecurely = false
+    private var _accountGeneration = 0
+    private var inFlightPendingIDs: Set<String> = []
+    private var activeFlushID: String?
+    private var lastTrackPersistAt: Double = 0
     private var logLines: [String] = []
     private var pendingQueue: [[String: Any]] = []
     private var currentTrack: LBTrackState?
@@ -785,8 +811,10 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             logLines = Array(saved.suffix(kLBMaxLogLines))
         }
         if let savedPending = d.array(forKey: kLBPendingKey) as? [[String: Any]] {
-            pendingQueue = Array(savedPending.suffix(kLBMaxPending))
+            // 容错读取：旧队列是裸 payload item（无 UUID），统一包装成带 _lb_id 的条目。
+            pendingQueue = Array(savedPending.suffix(kLBMaxPending)).map { CodaLBManager.normalizedPendingEntry($0) }
         }
+        restorePersistedCurrentTrack()
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
         nc.addObserver(self, selector: #selector(appDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
@@ -810,6 +838,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             appendLog(newValue ? "自动上报已开启" : "自动上报已关闭")
             if newValue {
                 if let cur = currentTrack, cur.confirmed {
+                    cur.lastPlayingNowAttemptAt = 0
                     sendPlayingNowIfNeeded(for: cur)
                     maybeSubmitCurrentTrack()
                 }
@@ -828,7 +857,8 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             d.set(newValue, forKey: kLBPlayingNowKey)
             guard old != newValue else { return }
             appendLog(newValue ? "playing_now 已开启" : "playing_now 已关闭（仅结束时上报）")
-            if newValue, let cur = currentTrack, cur.confirmed, !cur.playingNowSent {
+            if newValue, let cur = currentTrack, cur.confirmed {
+                cur.lastPlayingNowAttemptAt = 0
                 sendPlayingNowIfNeeded(for: cur)
             }
         }
@@ -901,30 +931,71 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         }
     }
 
+    // cachedToken / _tokenStoredInsecurely / _accountGeneration 只在 tokenLock 内访问，
+    // 避免网络回调、设置页与主线程 tick 并发读写。Keychain/UserDefaults 操作也在锁内
+    // 完成，防止读路径把旧值写回缓存覆盖刚保存的新 Token（临界区很短且不回调本类）。
     var token: String {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
         if let cached = cachedToken { return cached }
         if let stored = lbKeychainReadToken(), !stored.isEmpty {
+            // Keychain 已有 Token 时清掉可能残留的 UserDefaults 明文副本。
+            UserDefaults.standard.removeObject(forKey: kLBTokenKey)
+            _tokenStoredInsecurely = false
             cachedToken = stored
             return stored
         }
         if let legacy = UserDefaults.standard.string(forKey: kLBTokenKey), !legacy.isEmpty {
             if lbKeychainSaveToken(legacy) {
                 UserDefaults.standard.removeObject(forKey: kLBTokenKey)
+                _tokenStoredInsecurely = false
+            } else {
+                _tokenStoredInsecurely = true
             }
             cachedToken = legacy
             return legacy
         }
         cachedToken = ""
+        _tokenStoredInsecurely = false
         return ""
     }
 
+    /// Token 是否因 Keychain 写入失败而回退明文存放在 UserDefaults。
+    /// 成功存入 Keychain 或清除 Token 后为 false；供设置页做安全提示。
+    var tokenStoredInsecurely: Bool {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        if _tokenStoredInsecurely { return true }
+        // 尚未触发 token 读取/迁移时，UserDefaults 里有明文副本同样视为不安全存放。
+        return !(UserDefaults.standard.string(forKey: kLBTokenKey) ?? "").isEmpty
+    }
+
+    /// 账号代次：保存/清除 Token 时递增。异步提交与队列 flush 在发起时绑定该值，
+    /// 回调时不一致说明账号已切换，旧结果直接丢弃、不入队。
+    var accountGeneration: Int {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        return _accountGeneration
+    }
+
+    private func bumpAccountGeneration() {
+        tokenLock.lock()
+        _accountGeneration += 1
+        tokenLock.unlock()
+    }
+
     private func storeToken(_ newToken: String) {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
         cachedToken = newToken
         if lbKeychainSaveToken(newToken) {
             UserDefaults.standard.removeObject(forKey: kLBTokenKey)
+            _tokenStoredInsecurely = false
         } else {
             UserDefaults.standard.set(newToken, forKey: kLBTokenKey)
+            _tokenStoredInsecurely = true
         }
+        _accountGeneration += 1
     }
 
     var userName: String {
@@ -933,16 +1004,18 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
 
     private func clearPendingQueue(reason: String) {
         guard !pendingQueue.isEmpty else {
-            pendingGeneration += 1
+            bumpAccountGeneration()
             flushingPending = false
+            activeFlushID = nil
             flushFailures = 0
             flushDelay = 60.0
             return
         }
         pendingQueue.removeAll()
         UserDefaults.standard.set(pendingQueue, forKey: kLBPendingKey)
-        pendingGeneration += 1
+        bumpAccountGeneration()
         flushingPending = false
+        activeFlushID = nil
         flushFailures = 0
         flushDelay = 60.0
         appendLog("已清空待重试队列（\(reason)）")
@@ -954,7 +1027,11 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             DispatchQueue.main.async { [weak self] in self?.clearToken() }
             return
         }
+        tokenLock.lock()
         cachedToken = ""
+        _tokenStoredInsecurely = false
+        _accountGeneration += 1
+        tokenLock.unlock()
         lbKeychainDeleteToken()
         let d = UserDefaults.standard
         d.removeObject(forKey: kLBTokenKey)
@@ -974,9 +1051,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             }
             return
         }
+        guard logEnabled else { return }
         let line = "[\(lbTimeStamp())] \(isError ? "❌ " : "")\(message)"
         NSLog("[CodaLB] %@", line)
-        guard logEnabled else { return }
         logLines.append(line)
         if logLines.count > kLBMaxLogLines {
             logLines.removeFirst(logLines.count - kLBMaxLogLines)
@@ -1088,17 +1165,14 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         appendLog("CodaListenBrainz 已加载 v\(kLBVersion)")
         ensureOverlay()
         updateFloatingButtonAppearance()
-        timer?.invalidate()
-        let t = Timer(timeInterval: 1.0, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
-        t.tolerance = 0.15
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        scheduleTimer(interval: UIApplication.shared.applicationState == .background ? 5.0 : 1.0)
         tick()
         flushPendingQueue()
     }
 
     @objc private func appDidBecomeActive() {
         appendLog("App 回到前台，刷新上报状态")
+        if started { scheduleTimer(interval: 1.0) }
         ensureOverlay()
         tick()
         flushPendingQueue()
@@ -1107,6 +1181,18 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
     @objc private func appDidEnterBackground() {
         appendLog("App 进入后台，继续监听播放")
         observeInfo(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        persistCurrentTrack(force: true)
+        // 后台降到 5s：切歌/暂停仍由 swizzle 即时送达，tick 只做已听时长结算
+        // （按墙钟 dt×rate 计入，5s 间隔不影响正确性）与队列重试检查。
+        if started { scheduleTimer(interval: 5.0) }
+    }
+
+    private func scheduleTimer(interval: TimeInterval) {
+        timer?.invalidate()
+        let t = Timer(timeInterval: interval, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+        t.tolerance = interval > 1.0 ? 1.0 : 0.15
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     private var appStateLabel: String {
@@ -1155,7 +1241,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         let bounds = scene.coordinateSpace.bounds
         let win = LBOverlayWindow(windowScene: scene)
         win.frame = bounds
-        win.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 50.0)
+        // statusBar+1：高于 Coda 内容与状态栏，但低于 alert 级系统弹窗（及键盘），
+        // 避免悬浮球盖住系统确认框/键盘。
+        win.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.statusBar.rawValue + 1.0)
         win.backgroundColor = .clear
         let root = UIViewController()
         root.view.backgroundColor = .clear
@@ -1320,10 +1408,17 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             .compactMap { $0 as? UIWindowScene }
             .flatMap { $0.windows }
         for window in sceneWindows {
-            if window === overlayWindow { continue }
-            if window.isHidden || window.alpha <= 0.01 { continue }
-            let exists = window.gestureRecognizers?.contains(where: { $0 is LBThreeFingerGesture }) ?? false
-            if exists { continue }
+            // 只注入主（key、normal 层级）窗口；设置页是该窗口内的 presented VC，
+            // 弹窗/键盘等独立窗口不注入，并清理此前误注入的窗口。
+            let eligible = window !== overlayWindow && window.isKeyWindow &&
+                window.windowLevel.rawValue <= UIWindow.Level.normal.rawValue &&
+                !window.isHidden && window.alpha > 0.01
+            let existing = window.gestureRecognizers?.filter { $0 is LBThreeFingerGesture } ?? []
+            if !eligible {
+                existing.forEach { window.removeGestureRecognizer($0) }
+                continue
+            }
+            if !existing.isEmpty { continue }
             let g = LBThreeFingerGesture(target: self, action: #selector(handleThreeFingerLongPress(_:)))
             g.numberOfTouchesRequired = 3
             g.minimumPressDuration = 0.8
@@ -1337,7 +1432,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
     }
 
     @objc private func handleThreeFingerLongPress(_ recognizer: UILongPressGestureRecognizer) {
-        guard recognizer.state == .began else { return }
+        guard recognizer.state == .began, !settingsOpen else { return }
         let feedback = UIImpactFeedbackGenerator(style: .medium)
         feedback.impactOccurred()
         appendLog(kLBThreeFingerMessage)
@@ -1346,7 +1441,21 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        true
+        // 与滚动/点按等单指手势可共存；遇到原生多指手势（捏合、旋转、三指长按/点按）
+        // 时让行，避免与 Coda 自身手势同时触发。
+        if otherGestureRecognizer is UIPinchGestureRecognizer ||
+            otherGestureRecognizer is UIRotationGestureRecognizer {
+            return false
+        }
+        if let longPress = otherGestureRecognizer as? UILongPressGestureRecognizer,
+           longPress.numberOfTouchesRequired >= 3 {
+            return false
+        }
+        if let tap = otherGestureRecognizer as? UITapGestureRecognizer,
+           tap.numberOfTouchesRequired >= 3 {
+            return false
+        }
+        return true
     }
 
     // MARK: Playback monitoring
@@ -1354,14 +1463,17 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
     private func creditCurrentTrackUpToNow() {
         guard let cur = currentTrack, cur.confirmed, cur.lastRate > 0.05 else { return }
         let now = lbNow()
-        var dt = now - cur.lastObservedAt
+        let dt = now - cur.lastObservedAt
         if dt <= 0.0 {
             cur.lastObservedAt = now
             return
         }
+        // 按上一观察区间的播放速率计入已听时长（2 倍速听 1 秒墙钟 = 推进 2 秒曲目；
+        // 速率刚变化时以旧速率结算该区间，误差至多一个观察间隔）。异常大速率钳制到 4。
+        var credited = dt * min(cur.lastRate, 4.0)
         let cap = cur.duration > 1.0 ? cur.duration + 5.0 : 600.0
-        if dt > cap { dt = cap }
-        cur.listenedSeconds += dt
+        if credited > cap { credited = cap }
+        cur.listenedSeconds += credited
         cur.lastObservedAt = now
         maybeSubmitCurrentTrack()
     }
@@ -1402,16 +1514,31 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         if cur == nil {
             isNew = true
         } else if let existing = cur {
-            let artistChanged = artist != existing.artist
-            let albumChanged = album != existing.album
+            // 身份判定综合标题/歌手/专辑/时长/进度连续性：
+            // 空→非空是元数据补全；双非空冲突但标题不变、进度连续、时长一致时
+            // 视为歌手/专辑后期修正，不重置已听时长。只有冲突同时伴随标题变化、
+            // 进度回落、时长明显不同或进度不连续，才判定真切歌。
             let titleChanged = rawTitle != existing.lastRawTitle
-            if artistChanged || albumChanged {
-                isNew = true
+            let artistConflict = !artist.isEmpty && !existing.artist.isEmpty && artist != existing.artist
+            let albumConflict = !album.isEmpty && !existing.album.isEmpty && album != existing.album
+            let durationConflict = duration > 1.0 && existing.duration > 1.0 &&
+                abs(duration - existing.duration) > max(4.0, existing.duration * 0.08)
+            let dtSinceObserved = max(0.0, now - existing.lastObservedAt)
+            let expectedElapsed = existing.lastElapsed +
+                (existing.lastRate > 0.05 ? dtSinceObserved * existing.lastRate : 0.0)
+            let progressContinuous = abs(elapsed - expectedElapsed) <=
+                max(2.5, dtSinceObserved * 0.5 + 1.5)
+            let elapsedReset = elapsed < 2.0 && existing.lastElapsed > 2.0
+
+            if artistConflict || albumConflict {
+                if titleChanged || elapsedReset || durationConflict || !progressContinuous {
+                    isNew = true
+                }
             }
             if !isNew && titleChanged {
                 if existing.lastRawTitle.isEmpty {
                     isNew = true
-                } else if elapsed < 2.0 && existing.lastElapsed > 2.0 {
+                } else if elapsedReset || (durationConflict && !progressContinuous) {
                     isNew = true
                 } else {
                     if existing.lastLoggedLyricTitle.isEmpty {
@@ -1420,9 +1547,19 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                     existing.lastLoggedLyricTitle = rawTitle
                 }
             }
-            if !isNew && !titleChanged && rate > 0.05 && elapsed < 2.0 &&
-                existing.lastElapsed > 10.0 && existing.confirmed {
-                isNew = true
+            if !isNew && !titleChanged {
+                // 单曲循环/拖回开头重播：进度回落到接近 0，且此前已实际播放过
+                // 一定秒数或比例。短歌（如 8s）完整播完一遍即可识别，不再要求 >10s；
+                // 回落上限随观察间隔放宽，容忍后台 5s tick 期间已重播数秒。
+                let playedEnough = existing.confirmed &&
+                    (existing.listenedSeconds >= 5.0 ||
+                     (existing.duration > 1.0 && existing.lastElapsed >= 3.0 &&
+                      existing.lastElapsed >= existing.duration * 0.6))
+                let resetCeiling = max(2.0, min(6.0, dtSinceObserved + 1.0))
+                if playedEnough && elapsed <= resetCeiling &&
+                    existing.lastElapsed > elapsed + 3.0 && !progressContinuous {
+                    isNew = true
+                }
             }
         }
 
@@ -1445,6 +1582,31 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             appendLog(String(format: "检测到曲目: %@ - %@ | 时长 %.0fs | %@ rate %.2f 进度 %.1fs",
                              fresh.title, fresh.artist, fresh.duration, appStateLabel, rate, elapsed))
         } else if let existing = cur {
+            // 元数据补全（空→非空）与后期修正（进度连续时的双非空冲突）都只更新
+            // 身份字段，保留 listenedSeconds/submitted 等收听状态。
+            var identityUpdated = false
+            if !artist.isEmpty && artist != existing.artist {
+                if !existing.artist.isEmpty {
+                    let key = "\(existing.artist) → \(artist)"
+                    if existing.lastLoggedArtistCorrection != key {
+                        existing.lastLoggedArtistCorrection = key
+                        appendLog("歌手元数据修正: \(key)（进度连续，保留已听时长）")
+                    }
+                }
+                existing.artist = artist
+                identityUpdated = true
+            }
+            if !album.isEmpty && album != existing.album {
+                if !existing.album.isEmpty {
+                    let key = "\(existing.album) → \(album)"
+                    if existing.lastLoggedAlbumCorrection != key {
+                        existing.lastLoggedAlbumCorrection = key
+                        appendLog("专辑元数据修正: \(key)（进度连续，保留已听时长）")
+                    }
+                }
+                existing.album = album
+                identityUpdated = true
+            }
             if duration > 1.0 && abs(duration - existing.duration) > 0.2 {
                 let oldDuration = existing.duration
                 existing.duration = duration
@@ -1453,6 +1615,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                 }
             }
             if existing.lastRawTitle.isEmpty { existing.lastRawTitle = rawTitle }
+            // 身份补全走 5s 节流落盘，避免元数据抖动时高频写 UserDefaults；
+            // 确认/提交/进后台时另有 force 落盘兜底。
+            if identityUpdated { persistCurrentTrack(force: false) }
         }
 
         guard let current = cur else { return }
@@ -1466,6 +1631,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             if elapsedAdvanced || backgroundPlaying {
                 current.confirmed = true
                 gHasSeenPlayback = true
+                current.confirmedAt = now
+                // startedAt 是按 elapsed 回推的理论开始，仅作参考：elapsed 可能含
+                // 拖动进度，不能当作已听时间，listened_at 不使用它。
                 current.startedAt = now - max(0.0, elapsed)
                 current.lastProgressAt = now
                 current.lastAdvanceAt = now
@@ -1476,6 +1644,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                 let source = (backgroundPlaying && !elapsedAdvanced) ? "后台判定" : "进度推进"
                 appendLog(String(format: "▶ 开始播放（%@）: %@ - %@ | 时长 %.0fs | 进度 %.1fs",
                                  source, current.title, current.artist, current.duration, elapsed))
+                persistCurrentTrack(force: true)
                 sendPlayingNowIfNeeded(for: current)
                 postStateChange()
             } else {
@@ -1493,7 +1662,11 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         current.lastObservedAt = now
         current.lastElapsed = elapsed
         current.lastRate = rate
+        // playing_now 失败后 playingNowSent 会被重置，播放中（含暂停恢复后的
+        // 下一次 tick/swizzle）在此补发；尝试间隔由 lastPlayingNowAttemptAt 节流。
+        if ratePlaying { sendPlayingNowIfNeeded(for: current) }
         maybeSubmitCurrentTrack()
+        persistCurrentTrack(force: false)
         syncFloatingRecord()
     }
 
@@ -1507,13 +1680,92 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                              cur.submitted ? "是" : "否"))
         }
         currentTrack = nil
+        clearPersistedCurrentTrack()
         postStateChange()
     }
 
+    // MARK: Current track persistence
+
+    /// 已确认曲目的身份、listened_at、已听秒数与 submitted 落盘，进程被杀/重启后
+    /// 恢复，避免已提交曲目重复上报、未达门槛的已听时长丢失。非 force 时 5s 节流。
+    private func persistCurrentTrack(force: Bool) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.persistCurrentTrack(force: force) }
+            return
+        }
+        guard let cur = currentTrack, cur.confirmed else { return }
+        let now = lbNow()
+        if !force && now - lastTrackPersistAt < 5.0 { return }
+        lastTrackPersistAt = now
+        let dict: [String: Any] = [
+            "v": NSNumber(value: 1),
+            "title": cur.title,
+            "artist": cur.artist,
+            "album": cur.album,
+            "lastRawTitle": cur.lastRawTitle,
+            "duration": NSNumber(value: cur.duration),
+            "lastElapsed": NSNumber(value: cur.lastElapsed),
+            "listenedSeconds": NSNumber(value: cur.listenedSeconds),
+            "startedAt": NSNumber(value: cur.startedAt),
+            "confirmedAt": NSNumber(value: cur.confirmedAt),
+            "listenedAt": NSNumber(value: cur.listenedAt),
+            "submitted": NSNumber(value: cur.submitted),
+            "savedAt": NSNumber(value: now)
+        ]
+        UserDefaults.standard.set(dict, forKey: kLBCurrentTrackKey)
+    }
+
+    private func clearPersistedCurrentTrack() {
+        lastTrackPersistAt = 0
+        UserDefaults.standard.removeObject(forKey: kLBCurrentTrackKey)
+    }
+
+    /// 启动恢复：超过 2 小时、时间异常或无标题的记录直接丢弃。恢复后 lastRate=0，
+    /// 不把进程死亡期间的时间计入已听；playingNowSent 不恢复，播放中会重新补发。
+    /// 若首个播放信息与恢复曲目不匹配，observeInfo 的切歌判定会结束它
+    /// （已 submitted 的不会重复提交，未提交但已达门槛的会补交一次）。
+    private func restorePersistedCurrentTrack() {
+        let d = UserDefaults.standard
+        guard let dict = d.dictionary(forKey: kLBCurrentTrackKey) else { return }
+        let now = lbNow()
+        let savedAt = lbDouble(dict["savedAt"])
+        let title = lbString(dict["title"])
+        guard !title.isEmpty, savedAt > 0,
+              now - savedAt <= kLBCurrentTrackRestoreMaxAge, savedAt - now <= 300.0 else {
+            d.removeObject(forKey: kLBCurrentTrackKey)
+            return
+        }
+        let track = LBTrackState()
+        track.title = title
+        track.artist = lbString(dict["artist"])
+        track.album = lbString(dict["album"])
+        track.lastRawTitle = lbString(dict["lastRawTitle"]).isEmpty ? title : lbString(dict["lastRawTitle"])
+        track.duration = max(0.0, lbDouble(dict["duration"]))
+        track.lastElapsed = max(0.0, lbDouble(dict["lastElapsed"]))
+        track.listenedSeconds = max(0.0, lbDouble(dict["listenedSeconds"]))
+        track.startedAt = lbDouble(dict["startedAt"])
+        track.confirmedAt = lbDouble(dict["confirmedAt"])
+        if track.confirmedAt <= 0 { track.confirmedAt = track.startedAt > 0 ? track.startedAt : savedAt }
+        track.listenedAt = Int(lbDouble(dict["listenedAt"]))
+        track.submitted = lbBool(dict["submitted"])
+        track.confirmed = true
+        track.playingNowSent = false
+        track.lastRate = 0
+        track.lastObservedAt = now
+        track.lastProgressAt = now
+        track.lastAdvanceAt = now
+        currentTrack = track
+        appendLog(String(format: "恢复上次曲目状态: %@ - %@ | 已听 %.0fs | 已上报:%@",
+                         track.title, track.artist, track.listenedSeconds,
+                         track.submitted ? "是" : "否"))
+    }
+
     private func thresholdSeconds(for track: LBTrackState) -> Double {
+        // 未知时长无法按比例计算：120s 实际收听已是充分证据（远超误触/试听），
+        // 又不像 240s 那样让无时长元数据的短歌/直播片段永远达不到门槛。
         let threshold = track.duration > 0.5
             ? min(track.duration * thresholdPercent / 100.0, 240.0)
-            : 240.0
+            : 120.0
         return max(1.0, threshold)
     }
 
@@ -1530,13 +1782,33 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             }
             return
         }
+        let now = lbNow()
+        if track.lastPlayingNowAttemptAt > 0 &&
+            now - track.lastPlayingNowAttemptAt < kLBPlayingNowRetryInterval {
+            return
+        }
+        track.lastPlayingNowAttemptAt = now
+        let attemptAt = now
         track.playingNowSent = true
         let item = itemForTrack(track, playedNow: true, listenedAt: 0)
         let label = "\(track.title) - \(track.artist)"
         submitListen(type: "playing_now", item: item, label: label, isSingle: false,
                      enqueueOnFailure: false) { [weak self] outcome, _ in
             guard let self = self else { return }
-            if outcome == .success { self.lastError = nil }
+            switch outcome {
+            case .success:
+                self.lastError = nil
+            case .retryable:
+                // 可重试失败（含账号切换丢弃）：重置标记，播放中的下一次
+                // tick/swizzle 或暂停恢复时补发，间隔由上方 30s 节流防刷屏。
+                // 若期间已发起新尝试（attemptAt 变化），旧回调不得重置新标记。
+                if track.lastPlayingNowAttemptAt == attemptAt {
+                    track.playingNowSent = false
+                }
+            case .permanent:
+                // 服务端明确拒绝则不反复补发；重新登录 Token 时会重置标记。
+                break
+            }
             self.postStateChange()
         }
     }
@@ -1556,7 +1828,13 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         let threshold = thresholdSeconds(for: cur)
         if cur.listenedSeconds + 0.25 < threshold { return }
         cur.submitted = true
-        cur.listenedAt = Int(floor(cur.startedAt))
+        // listened_at 口径：取插件实际确认开始播放的时刻 confirmedAt。
+        // 理论开始 startedAt（确认时刻 - elapsed）会被拖动进度污染，回溯等于
+        // 把没听过的时间算进去；confirmedAt 只差确认延迟（通常数秒），且随
+        // 曲目状态持久化，重启恢复同一值、submitted 标记保证不重复上报。
+        let listenedBase = cur.confirmedAt > 0 ? cur.confirmedAt : cur.startedAt
+        cur.listenedAt = Int(floor(listenedBase))
+        persistCurrentTrack(force: true)
         let label = "\(cur.title) - \(cur.artist)"
         appendLog(String(format: "达到上报门槛（已听 %.0fs / 门槛 %.0fs），提交 single: %@",
                          cur.listenedSeconds, threshold, label))
@@ -1608,6 +1886,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         req.timeoutInterval = 15.0
         req.setValue("Token \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let generationAtStart = accountGeneration
 
         let task = session.dataTask(with: req) { [weak self] data, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -1617,6 +1896,18 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             let ok = error == nil && status >= 200 && status < 300 && valid
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                if generationAtStart != self.accountGeneration {
+                    // 校验期间账号已被保存/清除：旧校验结果不得覆盖新账号状态。
+                    // 若当前保存的正是本次 Token（重复点击），按已登录处理。
+                    if ok && self.token == token {
+                        let name = self.userName.isEmpty ? "ListenBrainz" : self.userName
+                        completion?(true, "已登录 ListenBrainz：\(name)")
+                    } else {
+                        self.appendLog("Token 校验结果已忽略（账号状态已变化）", isError: true)
+                        completion?(false, "账号状态已变化，已忽略本次校验结果。")
+                    }
+                    return
+                }
                 if ok {
                     var name = lbString(json?["user_name"])
                     if name.isEmpty { name = "ListenBrainz" }
@@ -1633,6 +1924,10 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                     self.postStateChange()
                     self.flushPendingQueue()
                     if let cur = self.currentTrack, cur.confirmed {
+                        // 新账号/新 Token 下重新发送 playing_now（旧账号的已发送标记作废）。
+                        cur.playingNowSent = false
+                        cur.lastPlayingNowAttemptAt = 0
+                        cur.missingTokenLogged = false
                         self.sendPlayingNowIfNeeded(for: cur)
                         self.maybeSubmitCurrentTrack()
                     }
@@ -1664,6 +1959,10 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                               isSingle: Bool,
                               enqueueOnFailure: Bool,
                               completion: ((LBSubmitOutcome, String?) -> Void)?) {
+        // 发起时绑定账号代次与用户名：回调时账号已切换则丢弃结果、不入队，
+        // 避免旧账号的失败记录被新账号的队列重试上报。
+        let generationAtStart = accountGeneration
+        let userNameAtStart = userName
         let token = self.token
         if token.isEmpty {
             completion?(.permanent, "缺少 Token")
@@ -1692,6 +1991,13 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                guard generationAtStart == self.accountGeneration &&
+                        userNameAtStart == self.userName else {
+                    self.appendLog("\(type) 结果已丢弃（账号已切换）: \(label)")
+                    completion?(.retryable, "账号已切换，结果已丢弃")
+                    self.postStateChange()
+                    return
+                }
                 let ok = error == nil && status >= 200 && status < 300
                 if ok {
                     self.appendLog("\(type) 成功 (HTTP \(status)): \(label)")
@@ -1724,17 +2030,47 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         task.resume()
     }
 
+    // 队列条目为包装格式 {"_lb_id": UUID, "item": payload}，UUID 不进入 API payload；
+    // 旧版本持久化的是裸 payload item，读取时 normalizedPendingEntry 容错补 UUID。
+    private static func normalizedPendingEntry(_ entry: [String: Any]) -> [String: Any] {
+        if entry["item"] is [String: Any] {
+            var copy = entry
+            if lbString(copy["_lb_id"]).isEmpty {
+                copy["_lb_id"] = UUID().uuidString
+            }
+            return copy
+        }
+        return ["_lb_id": UUID().uuidString, "item": entry]
+    }
+
+    private static func pendingEntryID(_ entry: [String: Any]) -> String {
+        lbString(entry["_lb_id"])
+    }
+
+    private static func pendingPayloadItem(_ entry: [String: Any]) -> [String: Any] {
+        if let item = entry["item"] as? [String: Any] { return item }
+        return entry
+    }
+
     private func enqueuePendingItem(_ item: [String: Any], label: String) {
         if pendingQueue.count >= kLBMaxPending {
-            pendingQueue.removeFirst()
+            // 满员时删最旧的非发送中条目，绝不删 in-flight 项（其回调还要按 ID 对账）。
+            if let idx = pendingQueue.firstIndex(where: {
+                !inFlightPendingIDs.contains(Self.pendingEntryID($0))
+            }) {
+                pendingQueue.remove(at: idx)
+            } else {
+                appendLog("待重试队列已满且均为发送中，丢弃新记录: \(label)", isError: true)
+                return
+            }
         }
-        pendingQueue.append(item)
+        pendingQueue.append(["_lb_id": UUID().uuidString, "item": item])
         UserDefaults.standard.set(pendingQueue, forKey: kLBPendingKey)
         appendLog("已加入待重试队列（\(pendingQueue.count) 条）: \(label)")
     }
 
-    private func label(forPendingItem item: [String: Any]) -> String {
-        let md = item["track_metadata"] as? [String: Any]
+    private func label(forPendingEntry entry: [String: Any]) -> String {
+        let md = Self.pendingPayloadItem(entry)["track_metadata"] as? [String: Any]
         let title = lbString(md?["track_name"])
         let artist = lbString(md?["artist_name"])
         if title.isEmpty { return "待重试记录" }
@@ -1748,33 +2084,50 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         }
         if flushingPending || pendingQueue.isEmpty { return }
         if token.isEmpty { return }
-        let item = pendingQueue[0]
-        let label = self.label(forPendingItem: item)
-        let generation = pendingGeneration
+        let entry = pendingQueue[0]
+        let entryID = Self.pendingEntryID(entry)
+        let item = Self.pendingPayloadItem(entry)
+        let label = self.label(forPendingEntry: entry)
+        let generation = accountGeneration
         flushingPending = true
+        activeFlushID = entryID
+        inFlightPendingIDs.insert(entryID)
         lastFlushAttempt = lbNow()
         submitListen(type: "single", item: item, label: label, isSingle: false,
                      enqueueOnFailure: false) { [weak self] outcome, _ in
             guard let self = self else { return }
-            guard generation == self.pendingGeneration else { return }
-            self.flushingPending = false
-            switch outcome {
-            case .success:
-                self.flushFailures = 0
-                self.flushDelay = 60.0
-                if !self.pendingQueue.isEmpty {
-                    self.pendingQueue.removeFirst()
-                    UserDefaults.standard.set(self.pendingQueue, forKey: kLBPendingKey)
-                    self.appendLog("待重试队列剩余 \(self.pendingQueue.count) 条")
+            self.inFlightPendingIDs.remove(entryID)
+            // 只有仍是当前 flush 时才复位状态，避免旧回调误关新账号的 flush。
+            let wasActiveFlush = self.activeFlushID == entryID
+            if wasActiveFlush {
+                self.activeFlushID = nil
+                self.flushingPending = false
+            }
+            guard generation == self.accountGeneration else {
+                // 账号已切换（队列多半已清空）或同账号重新保存 Token（条目仍在队首）：
+                // 只要当前没有别的 flush 在跑且队列非空，就以新代次重新 flush。
+                if !self.flushingPending && !self.pendingQueue.isEmpty {
                     DispatchQueue.main.async { self.flushPendingQueue() }
                 }
-            case .permanent:
+                return
+            }
+            switch outcome {
+            case .success, .permanent:
                 self.flushFailures = 0
                 self.flushDelay = 60.0
-                if !self.pendingQueue.isEmpty {
-                    self.pendingQueue.removeFirst()
+                // 只删自己发送的那一条（按 UUID），不误删期间入队/移位的新条目。
+                if let idx = self.pendingQueue.firstIndex(where: {
+                    Self.pendingEntryID($0) == entryID
+                }) {
+                    self.pendingQueue.remove(at: idx)
                     UserDefaults.standard.set(self.pendingQueue, forKey: kLBPendingKey)
-                    self.appendLog("待重试记录被服务端拒绝，已丢弃（剩余 \(self.pendingQueue.count) 条）: \(label)", isError: true)
+                    if outcome == .success {
+                        self.appendLog("待重试队列剩余 \(self.pendingQueue.count) 条")
+                    } else {
+                        self.appendLog("待重试记录被服务端拒绝，已丢弃（剩余 \(self.pendingQueue.count) 条）: \(label)", isError: true)
+                    }
+                }
+                if !self.pendingQueue.isEmpty {
                     DispatchQueue.main.async { self.flushPendingQueue() }
                 }
             case .retryable:
@@ -1838,8 +2191,23 @@ private func lbInstallNowPlayingSwizzle() {
     let replacement: SetNowPlayingInfoIMP = { object, cmd, info in
         gOrigSetNowPlayingInfo?(object, cmd, info)
         let copy = info as? [String: Any]
-        DispatchQueue.main.async {
-            CodaLBManager.shared.observeInfo(copy)
+        gSwizzleLock.lock()
+        gPendingNowPlayingInfo = copy
+        gHasPendingNowPlayingInfo = true
+        if gNowPlayingDispatchScheduled {
+            gSwizzleLock.unlock()
+            return
+        }
+        gNowPlayingDispatchScheduled = true
+        gSwizzleLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + kLBSwizzleCoalesceInterval) {
+            gSwizzleLock.lock()
+            let latest = gHasPendingNowPlayingInfo ? gPendingNowPlayingInfo : nil
+            gPendingNowPlayingInfo = nil
+            gHasPendingNowPlayingInfo = false
+            gNowPlayingDispatchScheduled = false
+            gSwizzleLock.unlock()
+            CodaLBManager.shared.observeInfo(latest)
         }
     }
     gSwizzledSetNowPlayingInfoIMP = replacement

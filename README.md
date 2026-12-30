@@ -2,7 +2,7 @@
 
 给 iPhone 版 [Coda](https://github.com/91vrvd/Coda) 用的 **ListenBrainz 播放上报动态库（dylib）**。把 `CodaListenBrainz.dylib` 注入自签 IPA 即可使用，不需要越狱，也不依赖 Coda 的 JS 插件系统；注入方式与 [meizijiu-18/CodaTweak](https://github.com/meizijiu-18/CodaTweak) 相同。
 
-v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI 设置页、可拖拽的旋转唱片悬浮球，以及按 ListenBrainz 统计页风格重做的「收听洞察」页面；v2.0.1 完成正确性、数据安全、性能与构建验证优化；v2.1.0 将悬浮球改为可切换黑胶唱片/磨砂玻璃材质的旋转唱片；v2.1.2 修复播放时唱片旋转、将尺寸调回 64pt、参考半透明光泽唱片重绘纹理，并为缺失封面补充 ListenBrainz 元数据/封面查询及专辑名+歌手文字占位。
+v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI 设置页、可拖拽的旋转唱片悬浮球，以及按 ListenBrainz 统计页风格重做的「收听洞察」页面；v2.0.1 完成正确性、数据安全、性能与构建验证优化；v2.1.0 将悬浮球改为可切换黑胶唱片/磨砂玻璃材质的旋转唱片；v2.1.2 修复播放时唱片旋转、将尺寸调回 64pt、参考半透明光泽唱片重绘纹理，并为缺失封面补充 ListenBrainz 元数据/封面查询及专辑名+歌手文字占位；v2.1.3 做了一轮正确性与工程修复：账号数据隔离、上报与待重试队列可靠性、调试日志开关、统计分页与封面缓存，并加强构建/注入脚本的校验。
 
 ## 功能特性
 
@@ -54,6 +54,7 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 数据与图片策略：
 
+- **时区口径**：本周/本月/今年等范围边界、Listening Activity 的日期分桶与 Daily Activity 的星期 × 小时分桶，均按**设备当前时区**计算。
 - **默认只展示本地缓存**，不自动联网；点击统计页右上角刷新按钮才会重新分页拉取 ListenBrainz 全量记录（最多 100 页 × 1000 条，安全上限 10 万条；超过时页面与缓存会显示截断提示），并在后台线程解析 JSON、重算所有范围。
 - 统计接口遇到 401/403 时会自动回退匿名请求重试；最近收听列表也会使用本地缓存或在线封面。
 - 各范围统计缓存在 `Library/Caches/CodaListenBrainz/stats-v2-<用户名>-<range>.json`，并自动兼容读取 v1.6.0 旧缓存做展示。
@@ -61,12 +62,9 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 ## 下载
 
-前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.1.2，arm64，最低 iOS 16.0）。
+前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.1.3，arm64，最低 iOS 16.0）。
 
-v2.1.2 校验信息：
-
-- SHA-256：`BD6FAE2B152FE146E0C66F7D7349A911007E3F181D30F63BB52B1285AA86653F`
-- 大小：1,732,976 字节
+v2.1.3 的 SHA-256 校验值与文件大小以 [Release 页面](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest)公布的为准（旧版本 v2.1.2 的校验值不适用于 v2.1.3）。
 
 ## 注入与自签
 
@@ -153,6 +151,7 @@ CodaListenBrainzTweak/
 
 | 版本 | 主要变化 |
 | --- | --- |
+| v2.1.3 | 正确性与工程修复：账号隔离（统计缓存、待重试队列等按账号隔离，切换/退出账号不串数据）；上报正确性与待重试队列可靠性修复；调试日志开关真正控制日志记录；收听洞察统计分页与封面缓存修复，统计时间口径统一按设备时区；构建校验加强（`verify_dylib.py` 增加 CPU 类型、最低 iOS 版本、install name、链接库与符号定义校验，`inject_lb.py` 原子输出并校验架构/最低版本、保留符号链接与权限，workflow 固定 action SHA 并收紧权限） |
 | v2.1.2 | 修复播放时唱片不旋转（改用 `UIView.transform` 并补回被系统/窗口隐藏丢弃的动画）；悬浮球调回 64pt；参考半透明光泽唱片重绘黑胶/磨砂玻璃纹理与高光；收听洞察封面缺失时通过 ListenBrainz metadata lookup + Cover Art Archive 补全，仍无封面时在 Album Collage 显示专辑名与歌手 |
 | v2.1.1 | 修复通过下滑手势关闭 ListenBrainz 设置页后悬浮球不重新显示的问题：强引用设置页控制器、监听自适应弹窗下滑关闭回调并增强关闭状态检测 |
 | v2.1.0 | 悬浮球改为可旋转唱片：黑胶/磨砂玻璃两种外圈材质、中间显示当前专辑封面、播放时旋转暂停时停止；尺寸加大到 76pt，保留拖拽吸边与状态点；设置页新增外圈材质切换 |
