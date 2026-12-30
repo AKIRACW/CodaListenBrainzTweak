@@ -237,7 +237,7 @@ private final class LBFrostedDiscRingsView: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func draw(_ rect: CGRect) {
-        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        guard UIGraphicsGetCurrentContext() != nil else { return }
         let side = min(bounds.width, bounds.height)
         guard side > 0 else { return }
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
@@ -543,7 +543,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
 
     private func currentRotationAngle() -> CGFloat {
         let t = rotator.layer.presentation()?.transform ?? rotator.layer.transform
-        return atan2(CGFloat(t.m21), CGFloat(t.a11))
+        return atan2(CGFloat(t.m21), CGFloat(t.m11))
     }
 
     private func startSpin() {
