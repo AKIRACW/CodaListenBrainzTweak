@@ -64,7 +64,10 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.1.3，arm64，最低 iOS 16.0）。
 
-v2.1.3 的 SHA-256 校验值与文件大小以 [Release 页面](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest)公布的为准（旧版本 v2.1.2 的校验值不适用于 v2.1.3）。
+v2.1.3 校验信息：
+
+- SHA-256：`0774D9949F2BFCB9AE179C80C8609E089F035B7E01A344B0502751F4796AAAD8`
+- 大小：1,859,320 字节
 
 ## 注入与自签
 
