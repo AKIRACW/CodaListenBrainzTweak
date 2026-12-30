@@ -95,20 +95,15 @@ private enum LBTheme {
     })
 }
 
-private func lbFormatCount(_ value: Int) -> String {
-    if value >= 10000 {
-        return String(format: "%.1f万", Double(value) / 10000.0)
-    }
-    let f = NumberFormatter()
-    f.numberStyle = .decimal
-    return f.string(from: NSNumber(value: value)) ?? "\(value)"
-}
-
-private func lbShortDate(_ date: Date) -> String {
+private let lbShortDateTimeFormatter: DateFormatter = {
     let f = DateFormatter()
     f.locale = Locale(identifier: "zh_CN")
     f.dateFormat = "M/d HH:mm"
-    return f.string(from: date)
+    return f
+}()
+
+private func lbListenTime(_ ts: Int) -> String {
+    lbShortDateTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
 }
 
 // MARK: - ListenBrainz mark
@@ -212,11 +207,22 @@ private final class CodaLBSettingsModel: ObservableObject {
         showFloatingButton = value
     }
 
-    func setThresholdPercent(_ value: Double) {
-        let rounded = min(100.0, max(1.0, value.rounded()))
-        let m = LBManager
-        m.thresholdPercent = rounded
+    func commitThreshold() {
+        let rounded = min(100.0, max(1.0, thresholdPercent.rounded()))
         thresholdPercent = rounded
+        let m = LBManager
+        if abs(m.thresholdPercent - rounded) > 0.001 {
+            m.thresholdPercent = rounded
+        }
+    }
+
+    func clearAccount() {
+        LBManager.clearToken()
+        reload()
+        token = ""
+        userName = ""
+        validationOK = true
+        validationMessage = "已清除本地保存的 ListenBrainz Token 与待重试记录。"
     }
 
     func validateToken() {
@@ -250,7 +256,6 @@ private final class CodaLBSettingsModel: ObservableObject {
 struct CodaLBRootView: View {
     @StateObject private var model = CodaLBSettingsModel()
     @Environment(\.dismiss) private var dismiss
-    private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
     var body: some View {
         NavigationStack {
@@ -259,7 +264,7 @@ struct CodaLBRootView: View {
                 dataSection
                 reportSection
                 floatingSection
-                statusSection
+                LBStatusSection()
                 footerSection
             }
             .navigationTitle("ListenBrainz 播放上报")
@@ -275,9 +280,6 @@ struct CodaLBRootView: View {
                     }
                 }
             }
-        }
-        .onReceive(timer) { _ in
-            model.refreshStatus()
         }
     }
 
@@ -336,6 +338,14 @@ struct CodaLBRootView: View {
                 }
             }
             .disabled(model.validating)
+
+            if !model.token.isEmpty || !model.userName.isEmpty {
+                Button(role: .destructive) {
+                    model.clearAccount()
+                } label: {
+                    Label("清除 Token / 退出账号", systemImage: "trash")
+                }
+            }
 
             if let message = model.validationMessage {
                 Text(message)
@@ -401,10 +411,9 @@ struct CodaLBRootView: View {
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
-                Slider(value: Binding(
-                    get: { model.thresholdPercent },
-                    set: { model.setThresholdPercent($0) }
-                ), in: 1...100, step: 1)
+                Slider(value: $model.thresholdPercent, in: 1...100, step: 1, onEditingChanged: { editing in
+                    if !editing { model.commitThreshold() }
+                })
                 Text("达到 曲长 × \(Int(model.thresholdPercent))%（最高 240 秒）后提交 single")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -425,9 +434,24 @@ struct CodaLBRootView: View {
         }
     }
 
-    private var statusSection: some View {
+    private var footerSection: some View {
+        Section {
+            Text("CodaListenBrainz v\(kLBVersion) · SwiftUI 收听洞察 / 三指长按或悬浮球打开设置")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .listRowBackground(Color.clear)
+        }
+    }
+}
+
+private struct LBStatusSection: View {
+    @State private var statusText: String = ""
+    private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+
+    var body: some View {
         Section("播放状态") {
-            Text(model.statusText.isEmpty ? "暂无状态" : model.statusText)
+            Text(statusText.isEmpty ? "暂无状态" : statusText)
                 .font(.system(.footnote, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
@@ -438,15 +462,14 @@ struct CodaLBRootView: View {
                 Label("调试日志", systemImage: "doc.text.magnifyingglass")
             }
         }
-    }
-
-    private var footerSection: some View {
-        Section {
-            Text("CodaListenBrainz v2.0.0 · SwiftUI 收听洞察 / 三指长按或悬浮球打开设置")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .listRowBackground(Color.clear)
+        .onAppear {
+            statusText = LBManager.statusText
+        }
+        .onReceive(timer) { _ in
+            let next = LBManager.statusText
+            if next != statusText {
+                statusText = next
+            }
         }
     }
 }
@@ -520,7 +543,7 @@ private struct CodaLBLogsView: View {
 
 // MARK: - Stats models
 
-private enum LBTimeRange: String, Codable, CaseIterable, Identifiable {
+private enum LBTimeRange: String, Codable, CaseIterable, Identifiable, Sendable {
     case week = "this_week"
     case month = "this_month"
     case year = "this_year"
@@ -555,6 +578,13 @@ private enum LBTimeRange: String, Codable, CaseIterable, Identifiable {
         }
     }
 
+    private static func mondayStart(of date: Date, calendar: Calendar) -> Date {
+        let day = calendar.startOfDay(for: date)
+        let weekday = calendar.component(.weekday, from: day) // 1 = Sunday ... 7 = Saturday
+        let daysSinceMonday = (weekday + 5) % 7
+        return calendar.date(byAdding: .day, value: -daysSinceMonday, to: day) ?? day
+    }
+
     func interval(now: Date = Date()) -> (start: Date?, end: Date?) {
         let cal = Calendar.current
         let nowStart = cal.startOfDay(for: now)
@@ -562,7 +592,7 @@ private enum LBTimeRange: String, Codable, CaseIterable, Identifiable {
         case .all:
             return (nil, nil)
         case .week:
-            let start = cal.date(byAdding: .day, value: -6, to: nowStart)!
+            let start = Self.mondayStart(of: now, calendar: cal)
             return (start, now)
         case .month:
             let start = cal.date(from: cal.dateComponents([.year, .month], from: now))!
@@ -571,7 +601,7 @@ private enum LBTimeRange: String, Codable, CaseIterable, Identifiable {
             let start = cal.date(from: cal.dateComponents([.year], from: now))!
             return (start, now)
         case .lastWeek:
-            let thisWeekStart = cal.date(byAdding: .day, value: -6, to: nowStart)!
+            let thisWeekStart = Self.mondayStart(of: now, calendar: cal)
             let start = cal.date(byAdding: .day, value: -7, to: thisWeekStart)!
             return (start, thisWeekStart)
         case .lastMonth:
@@ -624,14 +654,14 @@ private enum LBChartUnit {
     case day, month, year
 }
 
-private struct LBArtist: Codable, Identifiable, Hashable {
+private struct LBArtist: Codable, Identifiable, Hashable, Sendable {
     let name: String
     let count: Int
     var imageURL: String?
     var id: String { name }
 }
 
-private struct LBAlbum: Codable, Identifiable, Hashable {
+private struct LBAlbum: Codable, Identifiable, Hashable, Sendable {
     let release: String
     let artist: String
     let count: Int
@@ -639,7 +669,7 @@ private struct LBAlbum: Codable, Identifiable, Hashable {
     var id: String { "\(release)|\(artist)" }
 }
 
-private struct LBTrack: Codable, Identifiable, Hashable {
+private struct LBTrack: Codable, Identifiable, Hashable, Sendable {
     let track: String
     let artist: String
     let release: String
@@ -648,13 +678,13 @@ private struct LBTrack: Codable, Identifiable, Hashable {
     var id: String { "\(track)|\(artist)" }
 }
 
-private struct LBDay: Codable, Identifiable, Hashable {
+private struct LBDay: Codable, Identifiable, Hashable, Sendable {
     let day: String
     let count: Int
     var id: String { day }
 }
 
-private struct LBListen: Codable, Identifiable, Hashable {
+private struct LBListen: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let listenedAt: Int
     let track: String
@@ -665,33 +695,34 @@ private struct LBListen: Codable, Identifiable, Hashable {
     var artistMBID: String?
     var releaseYear: Int?
     var genres: [String]?
+    var coverURL: String? = nil
 }
 
-private struct LBWeekdayHour: Codable, Hashable {
+private struct LBWeekdayHour: Codable, Hashable, Sendable {
     let weekday: Int
     let hour: Int
     let count: Int
 }
 
-private struct LBDecadeCount: Codable, Identifiable, Hashable {
+private struct LBDecadeCount: Codable, Identifiable, Hashable, Sendable {
     let decade: String
     let count: Int
     var id: String { decade }
 }
 
-private struct LBGenreCount: Codable, Identifiable, Hashable {
+private struct LBGenreCount: Codable, Identifiable, Hashable, Sendable {
     let genre: String
     let count: Int
     var id: String { genre }
 }
 
-private struct LBEvolutionSeries: Codable, Identifiable, Hashable {
+private struct LBEvolutionSeries: Codable, Identifiable, Hashable, Sendable {
     let name: String
     let values: [Int]
     var id: String { name }
 }
 
-private struct LBStatsCache: Codable {
+private struct LBStatsCache: Codable, Sendable {
     let username: String
     let range: LBTimeRange
     let generatedAt: Date
@@ -709,11 +740,13 @@ private struct LBStatsCache: Codable {
     let genreCounts: [LBGenreCount]
     let evolutionLabels: [String]
     let evolutionSeries: [LBEvolutionSeries]
+    let isTruncated: Bool
 
     enum CodingKeys: String, CodingKey {
         case username, range, generatedAt, totalListens, firstListenedAt, lastListenedAt
         case topArtists, topRecordings, dailyActivity, hourlyCounts, recentListens
         case topAlbums, weekdayHourCounts, decadeCounts, genreCounts, evolutionLabels, evolutionSeries
+        case isTruncated
     }
 
     init(username: String,
@@ -732,7 +765,8 @@ private struct LBStatsCache: Codable {
          decadeCounts: [LBDecadeCount] = [],
          genreCounts: [LBGenreCount] = [],
          evolutionLabels: [String] = [],
-         evolutionSeries: [LBEvolutionSeries] = []) {
+         evolutionSeries: [LBEvolutionSeries] = [],
+         isTruncated: Bool = false) {
         self.username = username
         self.range = range
         self.generatedAt = generatedAt
@@ -750,6 +784,7 @@ private struct LBStatsCache: Codable {
         self.genreCounts = genreCounts
         self.evolutionLabels = evolutionLabels
         self.evolutionSeries = evolutionSeries
+        self.isTruncated = isTruncated
     }
 
     init(from decoder: Decoder) throws {
@@ -771,6 +806,7 @@ private struct LBStatsCache: Codable {
         genreCounts = try c.decodeIfPresent([LBGenreCount].self, forKey: .genreCounts) ?? []
         evolutionLabels = try c.decodeIfPresent([String].self, forKey: .evolutionLabels) ?? []
         evolutionSeries = try c.decodeIfPresent([LBEvolutionSeries].self, forKey: .evolutionSeries) ?? []
+        isTruncated = try c.decodeIfPresent(Bool.self, forKey: .isTruncated) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -792,6 +828,7 @@ private struct LBStatsCache: Codable {
         try c.encode(genreCounts, forKey: .genreCounts)
         try c.encode(evolutionLabels, forKey: .evolutionLabels)
         try c.encode(evolutionSeries, forKey: .evolutionSeries)
+        try c.encode(isTruncated, forKey: .isTruncated)
     }
 }
 
@@ -879,9 +916,10 @@ private enum LBStatsError: LocalizedError {
 
 // MARK: - Coda local artwork cache reader
 
-private final class CodaLocalArtwork {
+private final class CodaLocalArtwork: @unchecked Sendable {
     static let shared = CodaLocalArtwork()
 
+    private let lock = NSLock()
     private var trackCovers: [String: String] = [:]
     private var albumCovers: [String: String] = [:]
     private var artistCovers: [String: String] = [:]
@@ -890,6 +928,18 @@ private final class CodaLocalArtwork {
 
     private init() {}
 
+    /// Re-scan Coda's local playback history and listening logs (thread-safe).
+    func reload() {
+        lock.lock()
+        defer { lock.unlock() }
+        trackCovers.removeAll()
+        albumCovers.removeAll()
+        artistCovers.removeAll()
+        imageDirs.removeAll()
+        loaded = false
+        loadIfNeededLocked()
+    }
+
     private func norm(_ s: String) -> String {
         s.trimmingCharacters(in: .whitespacesAndNewlines)
             .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "zh_CN"))
@@ -897,7 +947,7 @@ private final class CodaLocalArtwork {
             .lowercased()
     }
 
-    private func loadIfNeeded() {
+    private func loadIfNeededLocked() {
         if loaded { return }
         loaded = true
         let fm = FileManager.default
@@ -1028,7 +1078,9 @@ private final class CodaLocalArtwork {
     }
 
     func localCover(track: String, artist: String, album: String) -> String? {
-        loadIfNeeded()
+        lock.lock()
+        defer { lock.unlock() }
+        loadIfNeededLocked()
         let artistKey = norm(artist)
         var pic: String?
         if !album.isEmpty {
@@ -1042,7 +1094,9 @@ private final class CodaLocalArtwork {
     }
 
     func localCover(album: String, artist: String) -> String? {
-        loadIfNeeded()
+        lock.lock()
+        defer { lock.unlock() }
+        loadIfNeededLocked()
         let artistKey = norm(artist)
         let pic = albumCovers[norm(album) + "|" + artistKey] ?? albumCovers[norm(album)]
         if let p = pic, let file = localFile(for: p) { return file.path }
@@ -1050,7 +1104,9 @@ private final class CodaLocalArtwork {
     }
 
     func localArtistCover(_ artist: String) -> String? {
-        loadIfNeeded()
+        lock.lock()
+        defer { lock.unlock() }
+        loadIfNeededLocked()
         if let p = artistCovers[norm(artist)], let file = localFile(for: p) { return file.path }
         return nil
     }
@@ -1058,7 +1114,7 @@ private final class CodaLocalArtwork {
 
 // MARK: - Artwork loader
 
-private enum LBArtworkKind {
+private enum LBArtworkKind: String {
     case artist, album, track
 }
 
@@ -1066,8 +1122,11 @@ private actor LBArtworkLoader {
     static let shared = LBArtworkLoader()
 
     private var memory: [String: UIImage] = [:]
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    private var negativeCache: [String: Date] = [:]
     private let session: URLSession
     private let directory: URL
+    private let negativeTTL: TimeInterval = 600
 
     init() {
         let cfg = URLSessionConfiguration.default
@@ -1078,6 +1137,33 @@ private actor LBArtworkLoader {
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         directory = caches.appendingPathComponent("CodaListenBrainz").appendingPathComponent("artwork")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let dir = directory
+        _ = Task.detached(priority: .utility) {
+            Self.cleanupDirectory(dir)
+        }
+    }
+
+    nonisolated private static func cleanupDirectory(_ directory: URL) {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.contentModificationDateKey]
+        guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return }
+        let now = Date()
+        var kept: [(URL, Date)] = []
+        for file in files {
+            let mod = (try? file.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? Date.distantPast
+            if now.timeIntervalSince(mod) > 30 * 86400 {
+                try? fm.removeItem(at: file)
+            } else {
+                kept.append((file, mod))
+            }
+        }
+        let maxFiles = 400
+        if kept.count > maxFiles {
+            let sorted = kept.sorted { $0.1 < $1.1 }
+            for item in sorted.prefix(kept.count - maxFiles) {
+                try? fm.removeItem(at: item.0)
+            }
+        }
     }
 
     private func hashKey(_ s: String) -> String {
@@ -1085,19 +1171,33 @@ private actor LBArtworkLoader {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    private func readImage(_ source: String?, fallbackQuery: String?, kind: LBArtworkKind) async -> UIImage? {
+    private func isNegative(_ key: String) -> Bool {
+        guard let ts = negativeCache[key] else { return false }
+        if Date().timeIntervalSince(ts) > negativeTTL {
+            negativeCache.removeValue(forKey: key)
+            return false
+        }
+        return true
+    }
+
+    private func markNegative(_ key: String) {
+        negativeCache[key] = Date()
+    }
+
+    private func readImage(source: String?, fallbackQuery: String?, kind: LBArtworkKind) async -> UIImage? {
         if let source = source, !source.isEmpty {
-            let key = "src:" + source
-            if let img = memory[key] { return img }
+            let srcKey = "src:" + source
+            if isNegative(srcKey) { return nil }
+            if let img = memory[srcKey] { return img }
             let disk = directory.appendingPathComponent(hashKey(source) + ".img")
             if let data = try? Data(contentsOf: disk), let img = UIImage(data: data) {
-                memory[key] = img
+                memory[srcKey] = img
                 return img
             }
             if source.hasPrefix("/") || source.hasPrefix("file://") {
                 let path = source.hasPrefix("file://") ? (URL(string: source)?.path ?? source) : source
                 if let img = UIImage(contentsOfFile: path) {
-                    memory[key] = img
+                    memory[srcKey] = img
                     return img
                 }
             } else if let url = URL(string: source), let scheme = url.scheme?.lowercased(),
@@ -1106,16 +1206,18 @@ private actor LBArtworkLoader {
                    let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                    let img = UIImage(data: data) {
                     try? data.write(to: disk, options: .atomic)
-                    memory[key] = img
+                    memory[srcKey] = img
                     return img
                 }
+                markNegative(srcKey)
             }
         }
 
         guard let query = fallbackQuery, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
-        let qkey = "q:\(kind):\(query)"
+        let qkey = "q:\(kind.rawValue):\(query)"
+        if isNegative(qkey) { return nil }
         if let img = memory[qkey] { return img }
         let qdisk = directory.appendingPathComponent(hashKey(qkey) + ".img")
         if let data = try? Data(contentsOf: qdisk), let img = UIImage(data: data) {
@@ -1129,11 +1231,33 @@ private actor LBArtworkLoader {
             }
             return img
         }
+        markNegative(qkey)
         return nil
     }
 
     func load(source: String?, fallbackQuery: String?, kind: LBArtworkKind) async -> UIImage? {
-        await readImage(source, fallbackQuery: fallbackQuery, kind: kind)
+        let trimmedSource = (source ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedQuery = (fallbackQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let mergeKey: String
+        if !trimmedSource.isEmpty {
+            mergeKey = "src:" + trimmedSource
+        } else if !trimmedQuery.isEmpty {
+            mergeKey = "q:\(kind.rawValue):\(trimmedQuery)"
+        } else {
+            return nil
+        }
+        if let task = inFlight[mergeKey] {
+            return await task.value
+        }
+        let task = Task<UIImage?, Never> { [self] in
+            await self.readImage(source: trimmedSource.isEmpty ? nil : trimmedSource,
+                                 fallbackQuery: trimmedQuery.isEmpty ? nil : trimmedQuery,
+                                 kind: kind)
+        }
+        inFlight[mergeKey] = task
+        let result = await task.value
+        inFlight[mergeKey] = nil
+        return result
     }
 
     private func searchArtwork(query: String, kind: LBArtworkKind) async -> UIImage? {
@@ -1264,22 +1388,31 @@ private final class CodaLBStatsStore: ObservableObject {
         }
         isLoading = true
         errorMessage = nil
-        let user = LBManager.userName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let token = LBManager.token.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            let listens = try await Self.fetchAllListens(user: user, token: token)
-            let now = Date()
+            let user = LBManager.userName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let token = LBManager.token.trimmingCharacters(in: .whitespacesAndNewlines)
+            let (builtList, emptyResult) = try await Task.detached(priority: .userInitiated) {
+                let result = try await Self.fetchAllListens(user: user, token: token)
+                CodaLocalArtwork.shared.reload()
+                let now = Date()
+                var list: [LBStatsCache] = []
+                for r in LBTimeRange.allCases {
+                    list.append(Self.buildCache(username: user, range: r, listens: result.listens,
+                                                now: now, isTruncated: result.truncated))
+                }
+                return (list, result.listens.isEmpty)
+            }.value
             var built: [LBTimeRange: LBStatsCache] = [:]
-            for r in LBTimeRange.allCases {
-                built[r] = Self.buildCache(username: user, range: r, listens: listens, now: now)
-            }
+            for value in builtList { built[value.range] = value }
             for (_, value) in built {
                 self.writeCache(value)
             }
             self.cache = built[self.range]
             self.refreshedAt = self.cache?.generatedAt
-            if listens.isEmpty {
+            if emptyResult {
                 self.errorMessage = "没有获取到 ListenBrainz 收听记录，请确认账号是否已有 scrobble。"
+            } else if built[self.range]?.isTruncated == true {
+                self.errorMessage = "收听记录超过 10 万条，本次仅统计最近 10 万条。"
             }
         } catch {
             self.errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -1287,28 +1420,32 @@ private final class CodaLBStatsStore: ObservableObject {
         isLoading = false
     }
 
-    private static func requestHeaders(token: String) -> [String: String] {
-        [
-            "Authorization": "Token \(token)",
+    nonisolated private static func requestHeaders(token: String) -> [String: String] {
+        var headers = [
             "Accept": "application/json",
             "User-Agent": "CodaListenBrainzTweak/\(kLBVersion)"
         ]
+        if !token.isEmpty {
+            headers["Authorization"] = "Token \(token)"
+        }
+        return headers
     }
 
-    private static func fetchAllListens(user: String, token: String) async throws -> [LBListen] {
+    nonisolated private static func fetchAllListens(user: String, token: String) async throws -> (listens: [LBListen], truncated: Bool) {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 20.0
         cfg.timeoutIntervalForResource = 35.0
         let session = URLSession(configuration: cfg)
-        let headers = requestHeaders(token: token)
+        let authHeaders = requestHeaders(token: token)
+        let anonymousHeaders = requestHeaders(token: "")
         let encodedUser = user.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? user
         var all: [LBListen] = []
         var seen = Set<String>()
         var maxTs: Int?
-        let df = ISO8601DateFormatter()
-        df.formatOptions = [.withInternetDateTime]
+        let maxPages = 100
+        var truncated = false
 
-        for page in 0..<30 {
+        for page in 0..<maxPages {
             var comps = URLComponents(string: "https://api.listenbrainz.org/1/user/\(encodedUser)/listens")
             var items = [URLQueryItem(name: "count", value: "1000")]
             if let maxTs = maxTs { items.append(URLQueryItem(name: "max_ts", value: String(maxTs))) }
@@ -1316,9 +1453,20 @@ private final class CodaLBStatsStore: ObservableObject {
             guard let url = comps?.url else { throw LBStatsError.badResponse(0) }
             var req = URLRequest(url: url)
             req.httpMethod = "GET"
-            req.allHTTPHeaderFields = headers
-            let (data, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse else { throw LBStatsError.badResponse(0) }
+            req.allHTTPHeaderFields = token.isEmpty ? anonymousHeaders : authHeaders
+
+            var data: Data
+            var http: HTTPURLResponse
+            do {
+                (data, http) = try await fetchPage(session: session, request: req)
+                if !token.isEmpty && (http.statusCode == 401 || http.statusCode == 403) {
+                    var anon = req
+                    anon.allHTTPHeaderFields = anonymousHeaders
+                    (data, http) = try await fetchPage(session: session, request: anon)
+                }
+            } catch {
+                throw error
+            }
             guard (200..<300).contains(http.statusCode) else { throw LBStatsError.badResponse(http.statusCode) }
             guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw LBStatsError.badResponse(http.statusCode)
@@ -1330,8 +1478,8 @@ private final class CodaLBStatsStore: ObservableObject {
             var oldestTs: Int?
             for raw in rawListens {
                 let listenedAt = Int(lbDouble(raw["listened_at"]))
-                if let oldestTs = oldestTs, listenedAt >= oldestTs {
-                    // keep going; API is newest first
+                if let prevOldest = oldestTs {
+                    if listenedAt < prevOldest { oldestTs = listenedAt }
                 } else {
                     oldestTs = listenedAt
                 }
@@ -1384,17 +1532,41 @@ private final class CodaLBStatsStore: ObservableObject {
             guard let oldest = oldestTs, oldest > 0 else { break }
             if let prev = maxTs, oldest >= prev { break }
             maxTs = oldest - 1
-            _ = page
+            if page == maxPages - 1 { truncated = true }
         }
-        for l in all {
-            if let _ = df.date(from: "") { _ = l }
+        return (all, truncated)
+    }
+
+    nonisolated private static func fetchPage(session: URLSession, request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        var lastError: Error?
+        for attempt in 0..<3 {
+            do {
+                let (data, resp) = try await session.data(for: request)
+                guard let http = resp as? HTTPURLResponse else { throw LBStatsError.badResponse(0) }
+                if http.statusCode == 429 || (500..<600).contains(http.statusCode) {
+                    if attempt < 2 {
+                        try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_000_000_000)
+                        continue
+                    }
+                }
+                return (data, http)
+            } catch let error as LBStatsError {
+                throw error
+            } catch {
+                lastError = error
+                if attempt < 2 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_000_000_000)
+                    continue
+                }
+            }
         }
-        return all
+        throw lastError ?? LBStatsError.badResponse(0)
     }
 
     // MARK: Build cache
 
-    private static func buildCache(username: String, range: LBTimeRange, listens: [LBListen], now: Date) -> LBStatsCache {
+    nonisolated private static func buildCache(username: String, range: LBTimeRange, listens: [LBListen], now: Date,
+                                   isTruncated: Bool) -> LBStatsCache {
         let filtered = listens.filter { range.contains($0.listenedAt, now: now) }
         let cal = Calendar.current
 
@@ -1445,12 +1617,12 @@ private final class CodaLBStatsStore: ObservableObject {
 
         let topArtistNames = artistCounts.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }
             .prefix(10).map { $0.key }
-        var topArtists: [LBArtist] = topArtistNames.map { name in
+        let topArtists: [LBArtist] = topArtistNames.map { name in
             let count = artistCounts[name] ?? 0
             return LBArtist(name: name, count: count, imageURL: localArt.localArtistCover(name))
         }
 
-        var topAlbums: [LBAlbum] = albumCounts.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }
+        let topAlbums: [LBAlbum] = albumCounts.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }
             .prefix(10).map { key, count in
                 let parts = key.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
                 let release = parts.first ?? key
@@ -1462,7 +1634,7 @@ private final class CodaLBStatsStore: ObservableObject {
                 return LBAlbum(release: release, artist: artist, count: count, coverURL: cover)
             }
 
-        var topTracks: [LBTrack] = trackCounts.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }
+        let topTracks: [LBTrack] = trackCounts.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }
             .prefix(10).map { key, count in
                 let parts = key.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
                 let track = parts.first ?? key
@@ -1481,15 +1653,16 @@ private final class CodaLBStatsStore: ObservableObject {
         var bucketDates: [Date] = []
         if unit == .day {
             let s = cal.startOfDay(for: start ?? now)
-            let e = cal.startOfDay(for: end ?? now)
+            let cutoff = end ?? now
             var d = s
             var guardCount = 0
-            while d <= e && guardCount < 800 {
+            while d < cutoff && guardCount < 800 {
                 bucketDates.append(d)
                 guard let next = cal.date(byAdding: .day, value: 1, to: d) else { break }
                 d = next
                 guardCount += 1
             }
+            if bucketDates.isEmpty { bucketDates = [s] }
         } else if unit == .month {
             let s = cal.date(from: cal.dateComponents([.year, .month], from: start ?? now))!
             var d = s
@@ -1509,7 +1682,7 @@ private final class CodaLBStatsStore: ObservableObject {
             let thisYear = cal.component(.year, from: now)
             let minYear = min(years.min() ?? thisYear, thisYear)
             let maxYear = thisYear
-            var y = max(minYear, maxYear - 24)
+            var y = minYear
             while y <= maxYear {
                 if let d = cal.date(from: DateComponents(year: y, month: 1, day: 1)) { bucketDates.append(d) }
                 y += 1
@@ -1579,17 +1752,28 @@ private final class CodaLBStatsStore: ObservableObject {
         }
         let evoSeries = evoArtists.map { LBEvolutionSeries(name: $0, values: evoValues[$0] ?? []) }
 
-        let recent = filtered.sorted { $0.listenedAt > $1.listenedAt }.prefix(12)
+        let recent: [LBListen] = filtered.sorted { $0.listenedAt > $1.listenedAt }.prefix(12).map { l in
+            var copy = l
+            if copy.coverURL == nil || copy.coverURL?.isEmpty == true {
+                var cover = localArt.localCover(track: l.track, artist: l.artist, album: l.release)
+                if cover == nil, let m = l.releaseMBID, !m.isEmpty {
+                    cover = "https://coverartarchive.org/release/\(m)/front-250"
+                }
+                copy.coverURL = cover
+            }
+            return copy
+        }
         let firstTs = filtered.map(\.listenedAt).min()
         let lastTs = filtered.map(\.listenedAt).max()
 
         return LBStatsCache(username: username, range: range, generatedAt: now,
                             totalListens: filtered.count, firstListenedAt: firstTs, lastListenedAt: lastTs,
                             topArtists: topArtists, topRecordings: topTracks, dailyActivity: daily,
-                            hourlyCounts: hourly, recentListens: Array(recent),
+                            hourlyCounts: hourly, recentListens: recent,
                             topAlbums: topAlbums, weekdayHourCounts: weekdayHour,
                             decadeCounts: decades, genreCounts: genres,
-                            evolutionLabels: labels, evolutionSeries: evoSeries)
+                            evolutionLabels: labels, evolutionSeries: evoSeries,
+                            isTruncated: isTruncated)
     }
 }
 
@@ -1611,10 +1795,6 @@ private enum LBV2Theme {
     static let palette: [Color] = [orange, accent, teal, pink, yellow, Color(red: 0.35, green: 0.55, blue: 0.95), Color(red: 0.65, green: 0.45, blue: 0.85)]
 }
 
-private func lbShortNumber(_ value: Int) -> String {
-    if value >= 10000 { return String(format: "%.1fw", Double(value) / 10000.0) }
-    return "\(value)"
-}
 
 private struct LBCardBox<Content: View>: View {
     let title: String
@@ -1652,13 +1832,29 @@ private struct LBCardBox<Content: View>: View {
     }
 }
 
+private struct LBTruncatedBanner: View {
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "info.circle.fill")
+                .font(.system(size: 12))
+                .foregroundColor(.orange)
+            Text("收听记录超过 10 万条，本次统计仅基于最近 10 万条记录。")
+                .font(.system(size: 11))
+                .foregroundColor(LBV2Theme.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.12)))
+    }
+}
+
 private struct LBArtworkView: View {
     let source: String?
     let query: String?
     let kind: LBArtworkKind
     var corner: CGFloat = 8
     @State private var image: UIImage?
-    @State private var failed = false
 
     var body: some View {
         ZStack {
@@ -1675,7 +1871,6 @@ private struct LBArtworkView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
         .task(id: "\(source ?? "")|\(query ?? "")|\(corner)") {
-            failed = false
             image = await LBArtworkLoader.shared.load(source: source, fallbackQuery: query, kind: kind)
         }
     }
@@ -1761,7 +1956,7 @@ private struct CodaLBStatsView: View {
                 Text(store.cache?.username.isEmpty == false ? store.cache!.username : (LBManager.userName.isEmpty ? "ListenBrainz" : LBManager.userName))
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(LBV2Theme.primary)
-                Text("ListenBrainz 全量收听数据 · 默认展示本地缓存")
+                Text("ListenBrainz 收听数据 · 默认展示本地缓存")
                     .font(.system(size: 10))
                     .foregroundColor(LBV2Theme.secondary)
             }
@@ -1776,10 +1971,7 @@ private struct CodaLBStatsView: View {
     }
 
     private func lbCacheTime(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M/d HH:mm"
-        return "更新 " + f.string(from: date)
+        "更新 " + lbShortDateTimeFormatter.string(from: date)
     }
 
     private var rangePicker: some View {
@@ -1885,8 +2077,12 @@ private struct CodaLBStatsView: View {
         .background(RoundedRectangle(cornerRadius: 16).fill(LBV2Theme.card))
     }
 
+    @ViewBuilder
     private func cacheContent(_ cache: LBStatsCache) -> some View {
-        VStack(spacing: 12) {
+        Group {
+            if cache.isTruncated {
+                LBTruncatedBanner()
+            }
             LBListeningActivityCard(cache: cache)
             LBAlbumCollageCard(cache: cache)
             LBTopArtistsCard(cache: cache)
@@ -1902,7 +2098,7 @@ private struct CodaLBStatsView: View {
     }
 
     private var footer: some View {
-        Text("数据来自 ListenBrainz 全量收听记录 · 默认读取本地缓存，点击右上角更新才会联网刷新")
+        Text("数据来自 ListenBrainz 收听记录（默认读取本地缓存，点击右上角更新才会联网刷新）")
             .font(.system(size: 10))
             .foregroundColor(LBV2Theme.secondary)
             .multilineTextAlignment(.center)
@@ -2540,7 +2736,7 @@ private struct LBRecentListensCard: View {
                     ForEach(cache.recentListens.prefix(8)) { l in
                         HStack(spacing: 10) {
                             LBArtworkView(
-                                source: nil,
+                                source: l.coverURL,
                                 query: l.release.isEmpty ? "\(l.artist) \(l.track)" : "\(l.artist) \(l.release)",
                                 kind: .track,
                                 corner: 7
@@ -2567,12 +2763,6 @@ private struct LBRecentListensCard: View {
         }
     }
 
-    private func lbListenTime(_ ts: Int) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M/d HH:mm"
-        return f.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
     }
-}
 
 

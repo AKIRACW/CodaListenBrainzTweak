@@ -3,6 +3,10 @@ name: Build CodaListenBrainz dylib
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'dist/**'
+      - '.gitignore'
   workflow_dispatch:
 
 jobs:
@@ -19,6 +23,7 @@ jobs:
 
       - name: Build dylib (pure Swift + constructor stub, arm64, min iOS 16.0)
         run: |
+          set -euo pipefail
           mkdir -p build
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
@@ -32,17 +37,19 @@ jobs:
             src/CodaListenBrainzManager.swift src/CodaListenBrainzSwift.swift \
             -framework UIKit -framework SwiftUI -framework Foundation \
             -framework MediaPlayer -framework QuartzCore -framework CoreGraphics \
-            -framework CryptoKit
+            -framework CryptoKit -framework Security
           file CodaListenBrainz.dylib
           otool -L CodaListenBrainz.dylib
-          echo "--- mod init section ---"
-          otool -s __DATA __mod_init_func CodaListenBrainz.dylib
-          echo "--- CodaLBInit symbol ---"
+          echo "--- symbol check ---"
           nm -gU CodaListenBrainz.dylib | grep -E 'CodaLBInit' || true
+          echo "--- constructor & checksum verification ---"
+          python3 scripts/verify_dylib.py CodaListenBrainz.dylib
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
           name: CodaListenBrainz-dylib
-          path: CodaListenBrainz.dylib
+          path: |
+            CodaListenBrainz.dylib
+            CodaListenBrainz.dylib.sha256
           retention-days: 30

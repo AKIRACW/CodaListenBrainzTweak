@@ -13,11 +13,14 @@ import Foundation
 import MediaPlayer
 import QuartzCore
 import ObjectiveC
+import Security
 
-let kLBVersion = "2.0.0"
+let kLBVersion = "2.0.1"
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
+private let kLBKeychainService = "com.akiracw.codalistenbrainz"
+private let kLBKeychainAccount = "listenbrainz-token"
 private let kLBUserNameKey = "CodaLBUserName"
 private let kLBEnabledKey = "CodaLBEnabled"
 private let kLBPlayingNowKey = "CodaLBPlayingNowEnabled"
@@ -50,11 +53,55 @@ func lbDouble(_ value: Any?) -> Double {
     return 0.0
 }
 
-private func lbTimeStamp() -> String {
+private let lbTimeFormatter: DateFormatter = {
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
     f.dateFormat = "HH:mm:ss"
-    return f.string(from: Date())
+    return f
+}()
+
+private func lbTimeStamp() -> String {
+    lbTimeFormatter.string(from: Date())
+}
+
+// MARK: - Keychain token storage
+
+private func lbKeychainReadToken() -> String? {
+    let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: kLBKeychainService,
+        kSecAttrAccount as String: kLBKeychainAccount,
+        kSecReturnData as String: true,
+        kSecMatchLimit as String: kSecMatchLimitOne
+    ]
+    var item: CFTypeRef?
+    guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+          let data = item as? Data,
+          let token = String(data: data, encoding: .utf8) else { return nil }
+    return token
+}
+
+@discardableResult
+private func lbKeychainSaveToken(_ token: String) -> Bool {
+    let base: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: kLBKeychainService,
+        kSecAttrAccount as String: kLBKeychainAccount
+    ]
+    SecItemDelete(base as CFDictionary)
+    var attrs = base
+    attrs[kSecValueData as String] = Data(token.utf8)
+    attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    return SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
+}
+
+private func lbKeychainDeleteToken() {
+    let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: kLBKeychainService,
+        kSecAttrAccount as String: kLBKeychainAccount
+    ]
+    SecItemDelete(query as CFDictionary)
 }
 
 private func lbNow() -> Double {
@@ -350,6 +397,12 @@ private final class LBOverlayWindow: UIWindow {
 
 private final class LBThreeFingerGesture: UILongPressGestureRecognizer {}
 
+private enum LBSubmitOutcome: Equatable {
+    case success
+    case retryable
+    case permanent
+}
+
 private typealias SetNowPlayingInfoIMP = @convention(c) (AnyObject, Selector, NSDictionary?) -> Void
 private var gOrigSetNowPlayingInfo: SetNowPlayingInfoIMP?
 private var gSwizzledSetNowPlayingInfoIMP: SetNowPlayingInfoIMP?
@@ -367,6 +420,10 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
     private var settingsOpen = false
     private var flushingPending = false
     private var lastFlushAttempt: Double = 0
+    private var flushFailures = 0
+    private var flushDelay: Double = 60.0
+    private var pendingGeneration = 0
+    private var cachedToken: String?
     private var logLines: [String] = []
     private var pendingQueue: [[String: Any]] = []
     private var currentTrack: LBTrackState?
@@ -495,11 +552,67 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
     }
 
     var token: String {
-        UserDefaults.standard.string(forKey: kLBTokenKey) ?? ""
+        if let cached = cachedToken { return cached }
+        if let stored = lbKeychainReadToken(), !stored.isEmpty {
+            cachedToken = stored
+            return stored
+        }
+        if let legacy = UserDefaults.standard.string(forKey: kLBTokenKey), !legacy.isEmpty {
+            if lbKeychainSaveToken(legacy) {
+                UserDefaults.standard.removeObject(forKey: kLBTokenKey)
+            }
+            cachedToken = legacy
+            return legacy
+        }
+        cachedToken = ""
+        return ""
+    }
+
+    private func storeToken(_ newToken: String) {
+        cachedToken = newToken
+        if lbKeychainSaveToken(newToken) {
+            UserDefaults.standard.removeObject(forKey: kLBTokenKey)
+        } else {
+            UserDefaults.standard.set(newToken, forKey: kLBTokenKey)
+        }
     }
 
     var userName: String {
         UserDefaults.standard.string(forKey: kLBUserNameKey) ?? ""
+    }
+
+    private func clearPendingQueue(reason: String) {
+        guard !pendingQueue.isEmpty else {
+            pendingGeneration += 1
+            flushingPending = false
+            flushFailures = 0
+            flushDelay = 60.0
+            return
+        }
+        pendingQueue.removeAll()
+        UserDefaults.standard.set(pendingQueue, forKey: kLBPendingKey)
+        pendingGeneration += 1
+        flushingPending = false
+        flushFailures = 0
+        flushDelay = 60.0
+        appendLog("已清空待重试队列（\(reason)）")
+    }
+
+    /// Remove saved ListenBrainz token and pending records for the current account.
+    func clearToken() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.clearToken() }
+            return
+        }
+        cachedToken = ""
+        lbKeychainDeleteToken()
+        let d = UserDefaults.standard
+        d.removeObject(forKey: kLBTokenKey)
+        d.removeObject(forKey: kLBUserNameKey)
+        clearPendingQueue(reason: "清除 Token")
+        lastError = nil
+        appendLog("已清除 ListenBrainz Token 与待重试队列")
+        postStateChange()
     }
 
     // MARK: Logging
@@ -631,7 +744,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
         }
         observeInfo(MPNowPlayingInfoCenter.default().nowPlayingInfo)
         let now = lbNow()
-        if !pendingQueue.isEmpty && !flushingPending && now - lastFlushAttempt > 60.0 {
+        if !pendingQueue.isEmpty && !flushingPending && now - lastFlushAttempt > flushDelay {
             flushPendingQueue()
         }
     }
@@ -805,7 +918,10 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
             DispatchQueue.main.async { [weak self] in self?.ensureThreeFingerGesture() }
             return
         }
-        for window in UIApplication.shared.windows {
+        let sceneWindows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+        for window in sceneWindows {
             if window === overlayWindow { continue }
             if window.isHidden || window.alpha <= 0.01 { continue }
             let exists = window.gestureRecognizers?.contains(where: { $0 is LBThreeFingerGesture }) ?? false
@@ -1013,9 +1129,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
         let item = itemForTrack(track, playedNow: true, listenedAt: 0)
         let label = "\(track.title) - \(track.artist)"
         submitListen(type: "playing_now", item: item, label: label, isSingle: false,
-                     enqueueOnFailure: false) { [weak self] ok, _ in
+                     enqueueOnFailure: false) { [weak self] outcome, _ in
             guard let self = self else { return }
-            if ok { self.lastError = nil }
+            if outcome == .success { self.lastError = nil }
             self.postStateChange()
         }
     }
@@ -1041,9 +1157,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
                          cur.listenedSeconds, threshold, label))
         let item = itemForTrack(cur, playedNow: false, listenedAt: cur.listenedAt)
         submitListen(type: "single", item: item, label: label, isSingle: true,
-                     enqueueOnFailure: true) { [weak self] ok, _ in
+                     enqueueOnFailure: true) { [weak self] outcome, _ in
             guard let self = self else { return }
-            if ok { self.lastError = nil }
+            if outcome == .success { self.lastError = nil }
             self.postStateChange()
         }
     }
@@ -1099,9 +1215,13 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
                 if ok {
                     var name = lbString(json?["user_name"])
                     if name.isEmpty { name = "ListenBrainz" }
-                    let d = UserDefaults.standard
-                    d.set(token, forKey: kLBTokenKey)
-                    d.set(name, forKey: kLBUserNameKey)
+                    let previousToken = self.token
+                    let previousUser = self.userName
+                    self.storeToken(token)
+                    UserDefaults.standard.set(name, forKey: kLBUserNameKey)
+                    if !previousToken.isEmpty && (previousToken != token || previousUser != name) {
+                        self.clearPendingQueue(reason: "切换 ListenBrainz 账号")
+                    }
                     self.lastError = nil
                     self.appendLog("Token 校验成功，已登录: \(name)")
                     self.updateFloatingButtonAppearance()
@@ -1138,20 +1258,20 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
                               label: String,
                               isSingle: Bool,
                               enqueueOnFailure: Bool,
-                              completion: ((Bool, String?) -> Void)?) {
+                              completion: ((LBSubmitOutcome, String?) -> Void)?) {
         let token = self.token
         if token.isEmpty {
-            completion?(false, "缺少 Token")
+            completion?(.permanent, "缺少 Token")
             return
         }
         let body: [String: Any] = ["listen_type": type, "payload": [item]]
         guard let json = try? JSONSerialization.data(withJSONObject: body) else {
             appendLog("构造 \(type) 请求失败: JSON 编码失败", isError: true)
-            completion?(false, "JSON 编码失败")
+            completion?(.permanent, "JSON 编码失败")
             return
         }
         guard let url = URL(string: kLBAPIBase + "/1/submit-listens") else {
-            completion?(false, "无法生成请求地址。")
+            completion?(.permanent, "无法生成请求地址。")
             return
         }
         var req = URLRequest(url: url)
@@ -1171,7 +1291,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
                 if ok {
                     self.appendLog("\(type) 成功 (HTTP \(status)): \(label)")
                     self.lastError = nil
-                    completion?(true, nil)
+                    completion?(.success, nil)
                 } else {
                     let detail: String
                     if let error = error {
@@ -1180,12 +1300,18 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
                         let trimmed = text.count > 180 ? String(text.prefix(180)) : text
                         detail = "HTTP \(status) \(trimmed)"
                     }
+                    let outcome: LBSubmitOutcome
+                    if error != nil || status == 0 || status == 408 || status == 429 || status >= 500 {
+                        outcome = .retryable
+                    } else {
+                        outcome = .permanent
+                    }
                     self.appendLog("\(type) 失败: \(detail) | \(label)", isError: true)
                     self.lastError = detail
-                    if enqueueOnFailure && isSingle {
+                    if enqueueOnFailure && isSingle && outcome == .retryable {
                         self.enqueuePendingItem(item, label: label)
                     }
-                    completion?(false, detail)
+                    completion?(outcome, detail)
                 }
                 self.postStateChange()
             }
@@ -1219,19 +1345,39 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
         if token.isEmpty { return }
         let item = pendingQueue[0]
         let label = self.label(forPendingItem: item)
+        let generation = pendingGeneration
         flushingPending = true
         lastFlushAttempt = lbNow()
         submitListen(type: "single", item: item, label: label, isSingle: false,
-                     enqueueOnFailure: false) { [weak self] ok, _ in
+                     enqueueOnFailure: false) { [weak self] outcome, _ in
             guard let self = self else { return }
+            guard generation == self.pendingGeneration else { return }
             self.flushingPending = false
-            if ok && !self.pendingQueue.isEmpty {
-                self.pendingQueue.removeFirst()
-                UserDefaults.standard.set(self.pendingQueue, forKey: kLBPendingKey)
-                self.appendLog("待重试队列剩余 \(self.pendingQueue.count) 条")
-                DispatchQueue.main.async { self.flushPendingQueue() }
-            } else {
+            switch outcome {
+            case .success:
+                self.flushFailures = 0
+                self.flushDelay = 60.0
+                if !self.pendingQueue.isEmpty {
+                    self.pendingQueue.removeFirst()
+                    UserDefaults.standard.set(self.pendingQueue, forKey: kLBPendingKey)
+                    self.appendLog("待重试队列剩余 \(self.pendingQueue.count) 条")
+                    DispatchQueue.main.async { self.flushPendingQueue() }
+                }
+            case .permanent:
+                self.flushFailures = 0
+                self.flushDelay = 60.0
+                if !self.pendingQueue.isEmpty {
+                    self.pendingQueue.removeFirst()
+                    UserDefaults.standard.set(self.pendingQueue, forKey: kLBPendingKey)
+                    self.appendLog("待重试记录被服务端拒绝，已丢弃（剩余 \(self.pendingQueue.count) 条）: \(label)", isError: true)
+                    DispatchQueue.main.async { self.flushPendingQueue() }
+                }
+            case .retryable:
+                self.flushFailures += 1
+                let exponent = Double(min(self.flushFailures - 1, 4))
+                self.flushDelay = min(600.0, 60.0 * pow(2.0, exponent))
                 self.lastFlushAttempt = lbNow()
+                self.appendLog("待重试队列将 \(Int(self.flushDelay)) 秒后重试（连续失败 \(self.flushFailures) 次）")
             }
         }
     }
