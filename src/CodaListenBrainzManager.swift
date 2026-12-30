@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.2.2"
+let kLBVersion = "2.2.3"
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -164,6 +164,15 @@ private final class LBVinylSurfaceView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    // Dynamic colors are resolved at draw time; redraw when the system
+    // appearance flips while the ball is on screen.
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            setNeedsDisplay()
+        }
+    }
+
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         let side = min(bounds.width, bounds.height)
@@ -300,6 +309,15 @@ private final class LBFrostedDiscRingsView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    // Dynamic colors are resolved at draw time; redraw when the system
+    // appearance flips while the ball is on screen.
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            setNeedsDisplay()
+        }
+    }
+
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         let side = min(bounds.width, bounds.height)
@@ -327,6 +345,13 @@ private final class LBFrostedDiscRingsView: UIView {
                                    endCenter: center, endRadius: radius, options: [])
         }
 
+        let dark = traitCollection.userInterfaceStyle == .dark
+        // White ring strokes vanish on the light material over light Coda
+        // surfaces; use dark strokes in light mode.
+        let ringStroke: (CGFloat) -> UIColor = { alpha in
+            dark ? UIColor(white: 1.0, alpha: alpha)
+                 : UIColor(white: 0.0, alpha: alpha * 0.72)
+        }
         let count = 56
         for i in 0..<count {
             let t = CGFloat(i) / CGFloat(max(1, count - 1))
@@ -335,10 +360,10 @@ private final class LBFrostedDiscRingsView: UIView {
                                                    width: r * 2.0, height: r * 2.0))
             if i % 9 == 0 {
                 ring.lineWidth = 0.72
-                UIColor(white: 1.0, alpha: 0.25).setStroke()
+                ringStroke(0.25).setStroke()
             } else {
                 ring.lineWidth = 0.40
-                UIColor(white: 1.0, alpha: i % 2 == 0 ? 0.13 : 0.055).setStroke()
+                ringStroke(i % 2 == 0 ? 0.13 : 0.055).setStroke()
             }
             ring.stroke()
         }
@@ -350,7 +375,7 @@ private final class LBFrostedDiscRingsView: UIView {
         let glossColors = [
             UIColor(white: 1.0, alpha: 0.0).cgColor,
             UIColor(white: 1.0, alpha: 0.0).cgColor,
-            UIColor(white: 1.0, alpha: 0.24).cgColor,
+            UIColor(white: 1.0, alpha: dark ? 0.24 : 0.16).cgColor,
             UIColor(white: 1.0, alpha: 0.0).cgColor,
             UIColor(white: 1.0, alpha: 0.0).cgColor
         ] as CFArray
@@ -364,13 +389,13 @@ private final class LBFrostedDiscRingsView: UIView {
 
         let rim = UIBezierPath(ovalIn: bounds.insetBy(dx: 0.55, dy: 0.55))
         rim.lineWidth = 1.1
-        UIColor(white: 1.0, alpha: 0.42).setStroke()
+        ringStroke(0.42).setStroke()
         rim.stroke()
         let inner = UIBezierPath(ovalIn: CGRect(x: center.x - radius * 0.495,
                                                 y: center.y - radius * 0.495,
                                                 width: radius * 0.99, height: radius * 0.99))
         inner.lineWidth = 1.0
-        UIColor(white: 1.0, alpha: 0.24).setStroke()
+        ringStroke(0.24).setStroke()
         inner.stroke()
     }
 }
@@ -385,6 +410,15 @@ private final class LBDiscPlaceholderView: UIView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    // Dynamic colors are resolved at draw time; redraw when the system
+    // appearance flips while the ball is on screen.
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            setNeedsDisplay()
+        }
+    }
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
@@ -427,6 +461,15 @@ private final class LBGlassSheenView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    // Dynamic colors are resolved at draw time; redraw when the system
+    // appearance flips while the ball is on screen.
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            setNeedsDisplay()
+        }
+    }
+
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         let w = bounds.width
@@ -435,6 +478,7 @@ private final class LBGlassSheenView: UIView {
         let space = CGColorSpaceCreateDeviceRGB()
 
         let edge = UIBezierPath(ovalIn: bounds.insetBy(dx: 0.5, dy: 0.5))
+        let dark = traitCollection.userInterfaceStyle == .dark
         let edgeColor = UIColor { traits in
             traits.userInterfaceStyle == .dark
                 ? UIColor(white: 1.0, alpha: 0.26)
@@ -451,9 +495,9 @@ private final class LBGlassSheenView: UIView {
         ctx.replacePathWithStrokedPath()
         ctx.clip()
         let rimColors = [
-            UIColor(white: 1.0, alpha: 0.96).cgColor,
+            UIColor(white: 1.0, alpha: dark ? 0.96 : 0.55).cgColor,
             UIColor(white: 1.0, alpha: 0.20).cgColor,
-            UIColor(white: 1.0, alpha: 0.70).cgColor,
+            UIColor(white: 1.0, alpha: dark ? 0.70 : 0.38).cgColor,
             UIColor(white: 1.0, alpha: 0.12).cgColor
         ] as CFArray
         if let rimGrad = CGGradient(colorsSpace: space, colors: rimColors, locations: nil) {
@@ -466,7 +510,7 @@ private final class LBGlassSheenView: UIView {
         let glossClip = UIBezierPath(ovalIn: CGRect(x: w * 0.15, y: h * 0.075, width: w * 0.70, height: h * 0.36))
         glossClip.addClip()
         let glossColors = [
-            UIColor(white: 1.0, alpha: 0.62).cgColor,
+            UIColor(white: 1.0, alpha: dark ? 0.62 : 0.34).cgColor,
             UIColor(white: 1.0, alpha: 0.0).cgColor
         ] as CFArray
         if let glossGrad = CGGradient(colorsSpace: space, colors: glossColors, locations: nil) {
@@ -479,7 +523,7 @@ private final class LBGlassSheenView: UIView {
 
         ctx.saveGState()
         ctx.setLineCap(.round)
-        ctx.setStrokeColor(UIColor(white: 1.0, alpha: 0.36).cgColor)
+        ctx.setStrokeColor(UIColor(white: 1.0, alpha: dark ? 0.36 : 0.20).cgColor)
         ctx.setLineWidth(1.1)
         ctx.addArc(center: CGPoint(x: w / 2.0, y: h / 2.0), radius: w / 2.0 - 3.0,
                    startAngle: CGFloat.pi * 0.22, endAngle: CGFloat.pi * 0.78, clockwise: false)
@@ -501,6 +545,15 @@ private final class LBVinylGlossView: UIView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    // Dynamic colors are resolved at draw time; redraw when the system
+    // appearance flips while the ball is on screen.
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            setNeedsDisplay()
+        }
+    }
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
@@ -619,7 +672,6 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         coverView.backgroundColor = .clear
         coverView.clipsToBounds = true
         coverView.layer.borderWidth = 1.0
-        coverView.layer.borderColor = UIColor(white: 1.0, alpha: 0.72).cgColor
         rotator.addSubview(coverView)
 
         coverImageView.contentMode = .scaleAspectFill
@@ -634,14 +686,12 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
 
         spindleView.backgroundColor = UIColor(white: 0.06, alpha: 0.92)
         spindleView.layer.borderWidth = 0.6
-        spindleView.layer.borderColor = UIColor(white: 1.0, alpha: 0.85).cgColor
         spindleView.isUserInteractionEnabled = false
         rotator.addSubview(spindleView)
 
         statusDot.isUserInteractionEnabled = false
         statusDot.backgroundColor = statusColor
         statusDot.layer.borderWidth = 2.0
-        statusDot.layer.borderColor = UIColor.white.cgColor
         statusDot.layer.shadowColor = UIColor.black.cgColor
         statusDot.layer.shadowOpacity = 0.25
         statusDot.layer.shadowRadius = 2.0
@@ -704,6 +754,30 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         statusDot.backgroundColor = color
     }
 
+    /// CGColor borders do not track dynamic colors, so resolve them for
+    /// the current appearance and re-apply on appearance flips. The status
+    /// dot ring uses systemBackground (white in light, black in dark) so
+    /// the dot stays separated from the disc in both modes.
+    private func applyAppearanceColors() {
+        let dark = traitCollection.userInterfaceStyle == .dark
+        let isVinyl = material != kLBFloatingMaterialFrosted
+        coverView.layer.borderColor = (isVinyl
+            ? UIColor(white: 1.0, alpha: 0.72)
+            : (dark ? UIColor(white: 1.0, alpha: 0.55)
+                    : UIColor(white: 0.0, alpha: 0.20))).cgColor
+        spindleView.layer.borderColor = UIColor(white: 1.0, alpha: 0.85).cgColor
+        statusDot.layer.borderColor = UIColor.systemBackground
+            .resolvedColor(with: traitCollection).cgColor
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            applyAppearanceColors()
+            setNeedsDisplay()
+        }
+    }
+
     func setMaterial(_ value: String) {
         let normalized = value == kLBFloatingMaterialFrosted ? kLBFloatingMaterialFrosted : kLBFloatingMaterialVinyl
         guard normalized != material else { return }
@@ -715,9 +789,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         sheenView.isHidden = isVinyl
         glassBackdrop.isHidden = isVinyl
         coverView.layer.borderWidth = isVinyl ? 1.0 : 1.2
-        coverView.layer.borderColor = isVinyl
-            ? UIColor(white: 1.0, alpha: 0.72).cgColor
-            : UIColor(white: 1.0, alpha: 0.55).cgColor
+        applyAppearanceColors()
         setNeedsLayout()
     }
 
@@ -1602,6 +1674,10 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         settingsOpenedAt = lbNow()
         updateFloatingButtonVisibility()
         let host = UIHostingController(rootView: CodaLBRootView())
+        // Semantic background follows the system appearance live; no
+        // overrideUserInterfaceStyle anywhere, so an open sheet tracks
+        // light/dark switches.
+        host.view.backgroundColor = .systemGroupedBackground
         host.title = "ListenBrainz"
         host.modalPresentationStyle = .formSheet
         settingsHost = host

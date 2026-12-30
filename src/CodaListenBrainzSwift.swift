@@ -39,6 +39,9 @@ private func lbDarkVariant(for hex: Int) -> Int {
     case 0x7C4DFF: return 0x9C7BFF
     case 0xE8546B: return 0xFF7D92
     case 0x98A0AE: return 0x8E99AC
+    // ListenBrainz mark on the dark logo tile
+    case 0x353070: return 0x9A92F0
+    case 0xEB743B: return 0xF58A4C
     // Page background gradient
     case 0xEDF4FF: return 0x0C1220
     case 0xF8FAFF: return 0x141B2B
@@ -87,8 +90,12 @@ private enum LBTheme {
     static let card = lbDynamicColor(light: 0xFFFFFF, dark: 0x1B212C)
     /// Slightly raised surface nested inside a card.
     static let raised = lbDynamicColor(light: 0xFFFFFF, dark: 0x2C3647)
-    /// Keep the purple/orange ListenBrainz mark readable on a light tile.
-    static let logoTile = lbDynamicColor(light: 0xFFFFFF, dark: 0xE8ECF5)
+    /// Logo tile: white in light mode, raised dark surface in dark mode
+    /// (the mark itself brightens via lbDarkVariant). A near-white tile in
+    /// dark mode was glaring and hid the white .primary entry icons.
+    static let logoTile = lbDynamicColor(light: 0xFFFFFF, dark: 0x2A2F3A)
+    /// Brand-orange entry icon, brightened in dark mode.
+    static let entryIcon = lbDynamicColor(light: 0xEB743B, dark: 0xF58A4C)
     /// Strong blue behind white text (keeps enough contrast in dark mode).
     static let accentFill = lbDynamicColor(light: 0x3F78D8, dark: 0x3A66C8)
     static let cardShadow = Color(uiColor: UIColor { traits in
@@ -499,7 +506,7 @@ struct CodaLBRootView: View {
                         )
                     Image(systemName: icon)
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(LBTheme.entryIcon)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(title) \(english)")
@@ -2737,12 +2744,23 @@ private enum LBV2Theme {
     static let primary = lbDynamicColor(light: 0x16181D, dark: 0xF2F3F5)
     static let secondary = lbDynamicColor(light: 0x6D717B, dark: 0x9A9FA9)
     static let grid = lbDynamicColor(light: 0xE6E8ED, dark: 0x2A2D34)
-    static let accent = Color(red: 0.48, green: 0.36, blue: 0.90)
-    static let orange = Color(red: 0.96, green: 0.51, blue: 0.25)
-    static let yellow = Color(red: 0.98, green: 0.76, blue: 0.30)
-    static let teal = Color(red: 0.15, green: 0.68, blue: 0.62)
-    static let pink = Color(red: 0.92, green: 0.34, blue: 0.58)
-    static let palette: [Color] = [orange, accent, teal, pink, yellow, Color(red: 0.35, green: 0.55, blue: 0.95), Color(red: 0.65, green: 0.45, blue: 0.85)]
+    // Chart/data colors brighten in dark mode so bars, areas and donut
+    // slices stay distinguishable on the dark card.
+    static let accent = lbDynamicColor(light: 0x7A5CE6, dark: 0x9C7BFF)
+    /// Deeper accent behind white text (selected range pill, update
+    /// button): the brightened dark accent would fail white-text contrast.
+    static let accentFill = lbDynamicColor(light: 0x6A4BD8, dark: 0x6A4BD8)
+    static let orange = lbDynamicColor(light: 0xF58240, dark: 0xFF9A57)
+    static let yellow = lbDynamicColor(light: 0xF9C24D, dark: 0xFFD166)
+    static let teal = lbDynamicColor(light: 0x26AEA0, dark: 0x3FD0C0)
+    static let pink = lbDynamicColor(light: 0xEB578A, dark: 0xFF7DAD)
+    static let palette: [Color] = [orange, accent, teal, pink, yellow,
+                                   lbDynamicColor(light: 0x598CF2, dark: 0x7BA4FF),
+                                   lbDynamicColor(light: 0xA673D9, dark: 0xBE93F5)]
+    /// Soft orange banner fill; stronger in dark mode where 0.12 alpha
+    /// nearly disappears against the dark page.
+    static let warningBanner = lbDynamicColor(light: 0xF58240, dark: 0xF58240,
+                                              lightAlpha: 0.12, darkAlpha: 0.22)
 }
 
 
@@ -2795,7 +2813,7 @@ private struct LBTruncatedBanner: View {
             Spacer(minLength: 0)
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.12)))
+        .background(RoundedRectangle(cornerRadius: 12).fill(LBV2Theme.warningBanner))
     }
 }
 
@@ -2850,6 +2868,8 @@ private struct LBArtworkView: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: corner, style: .continuous)
+            .stroke(LBV2Theme.border, lineWidth: 0.6))
         .task(id: "\(source ?? "")|\(artist)|\(release)|\(track)|\(query ?? "")|\(corner)") {
             image = nil
             didFinishLoading = false
@@ -3234,6 +3254,7 @@ private struct LBEmptyAccountView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .systemGroupedBackground))
     }
 }
 
@@ -3862,7 +3883,7 @@ private struct CodaLBStatsView: View {
                             .padding(.vertical, 8)
                             .background(
                                 Capsule()
-                                    .fill(store.range == r ? LBV2Theme.accent : LBV2Theme.card)
+                                    .fill(store.range == r ? LBV2Theme.accentFill : LBV2Theme.card)
                                     .overlay(Capsule().stroke(store.range == r ? Color.clear : LBV2Theme.border, lineWidth: 0.8))
                             )
                     }
@@ -3885,7 +3906,7 @@ private struct CodaLBStatsView: View {
             Spacer(minLength: 0)
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.12)))
+        .background(RoundedRectangle(cornerRadius: 12).fill(LBV2Theme.warningBanner))
     }
 
     private func banner(_ message: String) -> some View {
@@ -3921,7 +3942,7 @@ private struct CodaLBStatsView: View {
                 .foregroundColor(.white)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-                .background(Capsule().fill(LBV2Theme.accent))
+                .background(Capsule().fill(LBV2Theme.accentFill))
             }
             .disabled(store.isLoading)
         }
@@ -4318,6 +4339,7 @@ private func expandButton(expanded: Binding<Bool>) -> some View {
 
 private struct LBDailyHeatmapCard: View {
     let cache: LBStatsCache
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         LBCardBox(title: "Daily Activity", subtitle: "weekday × hour · \(cache.range.englishTitle)") {
@@ -4369,8 +4391,11 @@ private struct LBDailyHeatmapCard: View {
 
     private func heatColor(_ ratio: Double) -> Color {
         let r = max(0.0, min(1.0, ratio))
+        // Low-count cells need a higher opacity floor in dark mode or they
+        // sink into the dark card and read as empty cells.
+        let floor = colorScheme == .dark ? 0.55 : 0.35
         return Color(red: 0.78 + 0.18 * r, green: 0.34 + 0.38 * r, blue: 0.18 + 0.12 * r)
-            .opacity(0.35 + 0.65 * r)
+            .opacity(floor + (1.0 - floor) * r)
     }
 }
 
