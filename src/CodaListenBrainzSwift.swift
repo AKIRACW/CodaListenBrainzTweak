@@ -3719,6 +3719,7 @@ private struct CodaLBPlaylistDetailView: View {
     @State private var tracks: [LBTrackItem] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
+    @State private var showShare = false
 
     var body: some View {
         List {
@@ -3748,6 +3749,20 @@ private struct CodaLBPlaylistDetailView: View {
         .overlay { if isLoading && tracks.isEmpty { ProgressView() } }
         .navigationTitle(playlist.title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    showShare = true
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .disabled(isLoading || tracks.isEmpty)
+                .accessibilityLabel("分享歌单")
+            }
+        }
+        .sheet(isPresented: $showShare) {
+            LBPlaylistShareSheet(playlist: playlist, tracks: tracks, context: context)
+        }
         .task { await load() }
     }
 
@@ -3767,6 +3782,532 @@ private struct CodaLBPlaylistDetailView: View {
     }
 }
 
+
+// MARK: Playlist share (text / long image)
+
+/// One-image cap: 80 rows at 500pt wide / 2x keeps the bitmap around
+/// 1000x11500px (~46MB transient). Longer playlists note the truncation
+/// on the image and in the sheet; text share always includes every track.
+private let lbShareImageMaxTracks = 80
+
+private func lbPlaylistShareText(playlist: LBPlaylistItem, tracks: [LBTrackItem]) -> String {
+    var lines: [String] = [playlist.title]
+    var meta = ["共 \(tracks.count) 首"]
+    if !playlist.creator.isEmpty { meta.append("by \(playlist.creator)") }
+    lines.append(meta.joined(separator: " · "))
+    lines.append("")
+    for (index, item) in tracks.enumerated() {
+        var parts = [item.track.isEmpty ? "未知曲目" : item.track]
+        if !item.artist.isEmpty { parts.append(item.artist) }
+        if !item.release.isEmpty { parts.append(item.release) }
+        lines.append("\(index + 1). " + parts.joined(separator: " - "))
+    }
+    return lines.joined(separator: "\n")
+}
+
+/// Retains itself through the UIKit save callback. Saving goes through
+/// UIImageWriteToSavedPhotosAlbum (UIKit) instead of Photos framework:
+/// the dylib build does not link Photos, and this avoids depending on
+/// whether the host app happens to link it.
+private final class LBPhotoSaver: NSObject {
+    private var completion: ((Error?) -> Void)?
+    private var selfRetain: LBPhotoSaver?
+
+    func save(_ image: UIImage, completion: @escaping (Error?) -> Void) {
+        self.completion = completion
+        selfRetain = self
+        UIImageWriteToSavedPhotosAlbum(
+            image, self,
+            #selector(image(_:didFinishSavingWithError:contextInfo:)), nil)
+    }
+
+    @objc private func image(_ image: UIImage,
+                             didFinishSavingWithError error: Error?,
+                             contextInfo: UnsafeRawPointer?) {
+        let callback = completion
+        completion = nil
+        selfRetain = nil
+        callback?(error)
+    }
+}
+
+private struct LBActivityShareView: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        // Anchor the popover so presenting on iPad-sized windows cannot crash.
+        if let popover = controller.popoverPresentationController {
+            popover.sourceView = controller.view
+            popover.sourceRect = CGRect(x: controller.view.bounds.midX,
+                                        y: controller.view.bounds.midY,
+                                        width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+private struct LBPlaylistShareSheet: View {
+    let playlist: LBPlaylistItem
+    let tracks: [LBTrackItem]
+    let context: LBDashboardContext
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode = 0 // 0 = text, 1 = image
+    @State private var copied = false
+    @State private var shareImage: UIImage?
+    @State private var isGenerating = false
+    @State private var coverProgress: Double = 0
+    @State private var generateFailed = false
+    @State private var showActivity = false
+    @State private var saveMessage: String?
+    @State private var zoom: CGFloat = 1
+    @State private var lastZoom: CGFloat = 1
+
+    /// Direct save-to-album is only safe when the host app declares the
+    /// add-only photo usage string; without it iOS terminates the app on
+    /// the authorization request. The tweak is injected into Coda, whose
+    /// Info.plist we do not control, so check before offering the button.
+    private var canSaveToAlbum: Bool {
+        let usage = Bundle.main.object(
+            forInfoDictionaryKey: "NSPhotoLibraryAddUsageDescription") as? String
+        return !(usage ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var shareText: String {
+        lbPlaylistShareText(playlist: playlist, tracks: tracks)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 14) {
+                Picker("分享方式", selection: $mode) {
+                    Text("文字分享").tag(0)
+                    Text("图片分享").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+
+                if mode == 0 {
+                    textShare
+                } else {
+                    imageShare
+                }
+            }
+            .navigationTitle("分享歌单")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showActivity) {
+                if let shareImage = shareImage {
+                    LBActivityShareView(items: [shareImage])
+                }
+            }
+            .alert("保存到相册", isPresented: Binding(
+                get: { saveMessage != nil },
+                set: { if !$0 { saveMessage = nil } }
+            )) {
+                Button("好", role: .cancel) { saveMessage = nil }
+            } message: {
+                Text(saveMessage ?? "")
+            }
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+    }
+
+    // MARK: Text
+
+    private var textShare: some View {
+        VStack(spacing: 14) {
+            ScrollView {
+                Text(shareText)
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+            }
+            .background(Color(uiColor: .secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.horizontal, 16)
+
+            Button {
+                UIPasteboard.general.string = shareText
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                copied = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+            } label: {
+                Label(copied ? "已复制" : "一键复制",
+                      systemImage: copied ? "checkmark.circle.fill" : "doc.on.doc")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(copied ? .green : LBV2Theme.accentFill)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 16)
+        }
+    }
+
+    // MARK: Image
+
+    @ViewBuilder
+    private var imageShare: some View {
+        VStack(spacing: 14) {
+            if tracks.count > lbShareImageMaxTracks {
+                Text("歌单共 \(tracks.count) 首，长图展示前 \(lbShareImageMaxTracks) 首；文字分享包含全部曲目。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+            }
+
+            if let shareImage = shareImage {
+                GeometryReader { geo in
+                    ScrollView([.horizontal, .vertical], showsIndicators: false) {
+                        Image(uiImage: shareImage)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: max(geo.size.width - 32, 1) * zoom)
+                            .padding(.horizontal, 16)
+                            .onTapGesture(count: 2) {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    zoom = zoom > 1 ? 1 : 2
+                                    lastZoom = zoom
+                                }
+                            }
+                    }
+                }
+                .gesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            zoom = min(max(lastZoom * value, 1), 3)
+                        }
+                        .onEnded { _ in lastZoom = zoom }
+                )
+
+                VStack(spacing: 10) {
+                    if canSaveToAlbum {
+                        Button {
+                            saveToAlbum(shareImage)
+                        } label: {
+                            Label("保存到相册", systemImage: "square.and.arrow.down")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LBV2Theme.accentFill)
+                    } else {
+                        Text("Coda 未声明相册权限，无法直接保存；可通过系统分享存图。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    Button {
+                        showActivity = true
+                    } label: {
+                        Label("系统分享", systemImage: "square.and.arrow.up")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+            } else if generateFailed {
+                VStack(spacing: 12) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.secondary)
+                    Text("长图生成失败")
+                        .font(.headline)
+                    Button("重试") {
+                        generateFailed = false
+                        Task { await generateImage() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(LBV2Theme.accentFill)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(spacing: 14) {
+                    ProgressView(value: coverProgress) {
+                        Text(isGenerating ? "正在加载封面并生成长图…" : "准备生成长图…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .progressViewStyle(.linear)
+                    .padding(.horizontal, 40)
+                    Text("\(Int(coverProgress * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task(id: mode) {
+            if mode == 1 && shareImage == nil && !generateFailed {
+                await generateImage()
+            }
+        }
+    }
+
+    private func saveToAlbum(_ image: UIImage) {
+        // Re-check at tap time; never trigger the authorization prompt
+        // in a host that does not declare the usage string.
+        guard canSaveToAlbum else {
+            saveMessage = "Coda 未声明相册权限，无法直接保存；可通过系统分享存图。"
+            return
+        }
+        LBPhotoSaver().save(image) { error in
+            DispatchQueue.main.async {
+                if let error = error {
+                    UINotificationFeedbackGenerator().notificationOccurred(.error)
+                    saveMessage = "保存失败：\(error.localizedDescription)。可在系统设置中检查 Coda 的相册权限，或改用系统分享存图。"
+                } else {
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    saveMessage = "已保存到相册。"
+                }
+            }
+        }
+    }
+
+    private func generateImage() async {
+        guard shareImage == nil, !isGenerating else { return }
+        guard context.isCurrent else {
+            generateFailed = true
+            return
+        }
+        isGenerating = true
+        coverProgress = 0
+        defer { isGenerating = false }
+
+        let items = Array(tracks.prefix(lbShareImageMaxTracks))
+        // Dedupe covers (same album repeats) before hitting the loader;
+        // the loader itself caps non-urgent concurrency at 4.
+        var unique: [(key: String, item: LBTrackItem)] = []
+        var seen = Set<String>()
+        for item in items {
+            let key = lbShareCoverKey(item)
+            if seen.insert(key).inserted { unique.append((key, item)) }
+        }
+
+        var covers: [String: UIImage] = [:]
+        if unique.isEmpty {
+            coverProgress = 1
+        } else {
+            let token = context.token
+            var done = 0
+            await withTaskGroup(of: (String, UIImage?).self) { group in
+                for entry in unique {
+                    let item = entry.item
+                    let key = entry.key
+                    group.addTask {
+                        let image = await LBArtworkLoader.shared.load(
+                            source: item.coverURL,
+                            fallbackQuery: "\(item.artist) \(item.release.isEmpty ? item.track : item.release)",
+                            kind: .album,
+                            artist: item.artist, release: item.release, track: item.track,
+                            token: token, size: .small)
+                        return (key, image)
+                    }
+                }
+                for await (key, image) in group {
+                    if let image = image { covers[key] = image }
+                    done += 1
+                    coverProgress = Double(done) / Double(unique.count)
+                }
+            }
+        }
+        if Task.isCancelled { return }
+        guard context.isCurrent else {
+            generateFailed = true
+            return
+        }
+        let rendered = LBPlaylistShareRenderer.render(
+            playlist: playlist, tracks: items,
+            totalCount: tracks.count, covers: covers)
+        if let rendered = rendered {
+            shareImage = rendered
+        } else {
+            generateFailed = true
+        }
+    }
+}
+
+private func lbShareCoverKey(_ item: LBTrackItem) -> String {
+    if let url = item.coverURL, !url.isEmpty { return "url:" + url }
+    return "name:\(item.artist.lowercased())|\(item.release.lowercased())|\(item.track.lowercased())"
+}
+
+/// Long-image renderer. Fixed brand-dark design (deep navy + orange) in
+/// both system appearances so the exported image looks the same whenever
+/// it is generated.
+private enum LBPlaylistShareRenderer {
+    static func render(playlist: LBPlaylistItem, tracks: [LBTrackItem],
+                       totalCount: Int, covers: [String: UIImage]) -> UIImage? {
+        let width: CGFloat = 500
+        let margin: CGFloat = 28
+        let rowHeight: CGFloat = 76
+        let coverSide: CGFloat = 56
+
+        let titleFont = UIFont.systemFont(ofSize: 30, weight: .bold)
+        let titleWidth = width - margin * 2
+        let titleBounds = (playlist.title as NSString).boundingRect(
+            with: CGSize(width: titleWidth, height: 84),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: titleFont], context: nil)
+        let titleHeight = min(ceil(titleBounds.height), 80)
+        let headerHeight: CGFloat = 34 + titleHeight + 30 + 22
+        let footerHeight: CGFloat = 64
+        let height = headerHeight + rowHeight * CGFloat(tracks.count) + footerHeight
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: width, height: height), format: format)
+
+        let navyTop = lbHexColor(0x16203C)
+        let navyBottom = lbHexColor(0x0B0F1E)
+        let orange = lbHexColor(0xF58240)
+        let textPrimary = UIColor.white
+        let textSecondary = lbHexColor(0xB8C0D4)
+        let textTertiary = lbHexColor(0x7E879C)
+
+        return renderer.image { ctx in
+            let cg = ctx.cgContext
+            // Background gradient
+            let colors = [navyTop.cgColor, navyBottom.cgColor] as CFArray
+            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                         colors: colors, locations: [0, 1]) {
+                cg.drawLinearGradient(gradient, start: .zero,
+                                      end: CGPoint(x: 0, y: height), options: [])
+            } else {
+                navyBottom.setFill()
+                cg.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            }
+            // Orange accent bar across the top
+            orange.setFill()
+            cg.fill(CGRect(x: 0, y: 0, width: width, height: 6))
+
+            var y: CGFloat = 26
+            drawText("LISTENBRAINZ 歌单", in: CGRect(x: margin, y: y, width: titleWidth, height: 18),
+                     font: .systemFont(ofSize: 12, weight: .bold), color: orange, kern: 2)
+            y += 24
+            drawText(playlist.title,
+                     in: CGRect(x: margin, y: y, width: titleWidth, height: titleHeight),
+                     font: titleFont, color: textPrimary, lines: 2)
+            y += titleHeight + 8
+            let dateFormatter = DateFormatter()
+            dateFormatter.locale = Locale(identifier: "zh_CN")
+            dateFormatter.dateFormat = "yyyy年M月d日"
+            var meta = ["共 \(totalCount) 首", dateFormatter.string(from: Date())]
+            if !playlist.creator.isEmpty { meta.append("by \(playlist.creator)") }
+            if totalCount > tracks.count { meta.append("展示前 \(tracks.count) 首") }
+            drawText(meta.joined(separator: " · "),
+                     in: CGRect(x: margin, y: y, width: titleWidth, height: 18),
+                     font: .systemFont(ofSize: 13), color: textSecondary)
+            y += 30
+
+            for (index, item) in tracks.enumerated() {
+                let rowRect = CGRect(x: margin - 8, y: y + 4,
+                                     width: width - (margin - 8) * 2, height: rowHeight - 8)
+                if index % 2 == 0 {
+                    UIColor.white.withAlphaComponent(0.045).setFill()
+                    UIBezierPath(roundedRect: rowRect, cornerRadius: 14).fill()
+                }
+                drawText("\(index + 1)",
+                         in: CGRect(x: margin, y: y + 26, width: 30, height: 20),
+                         font: .monospacedDigitSystemFont(ofSize: 14, weight: .semibold),
+                         color: orange, alignment: .right)
+
+                let coverRect = CGRect(x: margin + 40, y: y + (rowHeight - coverSide) / 2,
+                                       width: coverSide, height: coverSide)
+                drawCover(covers[lbShareCoverKey(item)], in: coverRect, cg: cg)
+
+                let textX = coverRect.maxX + 14
+                let textWidth = width - margin - textX
+                drawText(item.track.isEmpty ? "未知曲目" : item.track,
+                         in: CGRect(x: textX, y: y + 10, width: textWidth, height: 22),
+                         font: .systemFont(ofSize: 16.5, weight: .semibold), color: textPrimary)
+                drawText(item.artist.isEmpty ? "未知歌手" : item.artist,
+                         in: CGRect(x: textX, y: y + 34, width: textWidth, height: 18),
+                         font: .systemFont(ofSize: 13.5), color: textSecondary)
+                if !item.release.isEmpty {
+                    drawText(item.release,
+                             in: CGRect(x: textX, y: y + 54, width: textWidth, height: 16),
+                             font: .systemFont(ofSize: 11.5), color: textTertiary)
+                }
+                y += rowHeight
+            }
+
+            // Footer
+            let lineY = y + 14
+            UIColor.white.withAlphaComponent(0.12).setFill()
+            cg.fill(CGRect(x: margin, y: lineY, width: titleWidth, height: 1))
+            drawText("由 CodaListenBrainz 生成 · ListenBrainz",
+                     in: CGRect(x: margin, y: lineY + 12, width: titleWidth, height: 18),
+                     font: .systemFont(ofSize: 12), color: textTertiary,
+                     alignment: .center)
+        }
+    }
+
+    private static func drawCover(_ image: UIImage?, in rect: CGRect, cg: CGContext) {
+        let path = UIBezierPath(roundedRect: rect, cornerRadius: 10)
+        cg.saveGState()
+        path.addClip()
+        if let image = image {
+            // Aspect-fill crop
+            let scale = max(rect.width / image.size.width, rect.height / image.size.height)
+            let drawSize = CGSize(width: image.size.width * scale,
+                                  height: image.size.height * scale)
+            image.draw(in: CGRect(x: rect.midX - drawSize.width / 2,
+                                  y: rect.midY - drawSize.height / 2,
+                                  width: drawSize.width, height: drawSize.height))
+        } else {
+            lbHexColor(0x232C47).setFill()
+            cg.fill(rect)
+            let config = UIImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
+            if let note = UIImage(systemName: "music.note", withConfiguration: config)?
+                .withTintColor(lbHexColor(0x8E99AC), renderingMode: .alwaysOriginal) {
+                let noteSize = note.size
+                note.draw(in: CGRect(x: rect.midX - noteSize.width / 2,
+                                     y: rect.midY - noteSize.height / 2,
+                                     width: noteSize.width, height: noteSize.height))
+            }
+        }
+        cg.restoreGState()
+        UIColor.white.withAlphaComponent(0.14).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+    }
+
+    private static func drawText(_ text: String, in rect: CGRect, font: UIFont,
+                                 color: UIColor, alignment: NSTextAlignment = .left,
+                                 lines: Int = 1, kern: CGFloat = 0) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = alignment
+        paragraph.lineBreakMode = lines > 1 ? .byWordWrapping : .byTruncatingTail
+        var attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+            .paragraphStyle: paragraph
+        ]
+        if kern != 0 { attributes[.kern] = kern }
+        (text as NSString).draw(in: rect, withAttributes: attributes)
+    }
+}
 
 private struct LBGenreBadge: View {
     let index: Int
