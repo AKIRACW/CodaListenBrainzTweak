@@ -563,13 +563,13 @@ struct CodaLBRootView: View {
                 set: { model.setFloatingMaterial($0) }
             )) {
                 Text("黑胶唱片").tag(kLBFloatingMaterialVinyl)
-                Text("磨砂玻璃").tag(kLBFloatingMaterialFrosted)
+                Text("透明玻璃").tag(kLBFloatingMaterialFrosted)
             }
             .pickerStyle(.segmented)
         } header: {
             Text("悬浮球")
         } footer: {
-            Text("黑胶唱片：外圈黑胶纹理，中间显示当前专辑封面；磨砂玻璃：外圈毛玻璃质感，同样显示专辑封面。音乐播放时唱片旋转，暂停时停止。关闭悬浮球后，仍可在 Coda 前台任意位置三指长按约 0.8 秒打开本设置。")
+            Text("悬浮控件就是一张旋转的唱片，中心唱片标显示当前专辑封面并随盘面一起旋转。黑胶唱片：黑色盘面、细沟槽与斜向光泽；透明玻璃唱片：半透明彩胶盘面，颜色取自当前封面主色，能透出下层界面。音乐播放时匀速旋转，暂停时停转。关闭悬浮球后，仍可在 Coda 前台任意位置三指长按约 0.8 秒打开本设置。")
         }
     }
 

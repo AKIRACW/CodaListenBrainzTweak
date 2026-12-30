@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.2.4" // playlist share
+let kLBVersion = "2.2.5" // spinning record floating disc
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -151,7 +151,7 @@ private final class LBTrackState {
     var artworkImage: UIImage?
 }
 
-// MARK: - Floating vinyl / frosted disc button
+// MARK: - Floating spinning record (vinyl / transparent glass)
 
 private final class LBVinylSurfaceView: UIView {
     override init(frame: CGRect) {
@@ -189,7 +189,7 @@ private final class LBVinylSurfaceView: UIView {
 
         // Glossy black vinyl base with a slightly lighter, glass-like outer rim.
         let baseColors = [
-            UIColor(white: 0.235, alpha: 1.0).cgColor,
+            UIColor(white: 0.20, alpha: 1.0).cgColor,
             UIColor(white: 0.105, alpha: 1.0).cgColor,
             UIColor(white: 0.040, alpha: 1.0).cgColor,
             UIColor(white: 0.105, alpha: 1.0).cgColor
@@ -219,7 +219,7 @@ private final class LBVinylSurfaceView: UIView {
             let r = radius * (0.495 + 0.472 * t)
             let ring = UIBezierPath(ovalIn: CGRect(x: center.x - r, y: center.y - r,
                                                    width: r * 2.0, height: r * 2.0))
-            let isBand = i % 19 == 0
+            let isBand = i % 13 == 0
             if isBand {
                 ring.lineWidth = 0.85
                 UIColor(white: 1.0, alpha: 0.16).setStroke()
@@ -247,7 +247,7 @@ private final class LBVinylSurfaceView: UIView {
         UIColor(white: 1.0, alpha: 0.13).setStroke()
         innerHalo.stroke()
 
-        // Crisp rim reflections keep the 64pt disc readable.
+        // Crisp rim reflections keep the 70pt disc readable.
         ctx.saveGState()
         ctx.setLineCap(.round)
         ctx.setStrokeColor(UIColor(white: 1.0, alpha: 0.34).cgColor)
@@ -298,7 +298,14 @@ private final class LBVinylSurfaceView: UIView {
     }
 }
 
+/// Transparent colored-vinyl ("glass") disc surface: a translucent tinted
+/// platter (tint sampled from the current cover) with fine grooves, so the
+/// interface underneath shows through like the reference clear record.
 private final class LBFrostedDiscRingsView: UIView {
+    var tint: UIColor = UIColor(red: 0.96, green: 0.55, blue: 0.16, alpha: 1.0) {
+        didSet { if tint != oldValue { setNeedsDisplay() } }
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
@@ -329,20 +336,21 @@ private final class LBFrostedDiscRingsView: UIView {
 
         ctx.saveGState()
         circle.addClip()
-        let tint = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(white: 1.0, alpha: 0.10)
-                : UIColor(white: 1.0, alpha: 0.22)
-        }
+        // Translucent tinted platter: denser toward the label and the rim
+        // (edge light), clearer mid-groove so the UI beneath shows through.
+        let dark0 = traitCollection.userInterfaceStyle == .dark
+        let baseAlpha: CGFloat = dark0 ? 0.52 : 0.46
         let washColors = [
-            tint.withAlphaComponent(0.0).cgColor,
-            tint.withAlphaComponent(0.75).cgColor,
-            tint.withAlphaComponent(0.15).cgColor
+            tint.withAlphaComponent(baseAlpha + 0.14).cgColor,
+            tint.withAlphaComponent(baseAlpha - 0.10).cgColor,
+            tint.withAlphaComponent(baseAlpha + 0.04).cgColor,
+            tint.withAlphaComponent(baseAlpha + 0.20).cgColor
         ] as CFArray
         if let wash = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                 colors: washColors, locations: [0.0, 0.62, 1.0]) {
-            ctx.drawRadialGradient(wash, startCenter: center, startRadius: radius * 0.40,
-                                   endCenter: center, endRadius: radius, options: [])
+                                 colors: washColors, locations: [0.0, 0.45, 0.82, 1.0]) {
+            ctx.drawRadialGradient(wash, startCenter: center, startRadius: radius * 0.20,
+                                   endCenter: center, endRadius: radius,
+                                   options: [.drawsAfterEndLocation])
         }
 
         let dark = traitCollection.userInterfaceStyle == .dark
@@ -352,13 +360,13 @@ private final class LBFrostedDiscRingsView: UIView {
             dark ? UIColor(white: 1.0, alpha: alpha)
                  : UIColor(white: 0.0, alpha: alpha * 0.72)
         }
-        let count = 56
+        let count = 72
         for i in 0..<count {
             let t = CGFloat(i) / CGFloat(max(1, count - 1))
             let r = radius * (0.50 + 0.455 * t)
             let ring = UIBezierPath(ovalIn: CGRect(x: center.x - r, y: center.y - r,
                                                    width: r * 2.0, height: r * 2.0))
-            if i % 9 == 0 {
+            if i % 12 == 0 {
                 ring.lineWidth = 0.72
                 ringStroke(0.25).setStroke()
             } else {
@@ -606,8 +614,8 @@ private final class LBVinylGlossView: UIView {
 }
 
 private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
-    static let diameter: CGFloat = 64.0
-    private static let spinDuration: CFTimeInterval = 5.0
+    static let diameter: CGFloat = 70.0
+    private static let spinDuration: CFTimeInterval = 7.0
     private static let spinAnimationKey = "lb.disc.spin"
 
     var onTap: (() -> Void)?
@@ -620,8 +628,10 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     private var statusColor: UIColor = UIColor(white: 0.55, alpha: 1.0)
     private var material: String = ""
     private var spinning = false
+    private var glassTint = UIColor(red: 0.96, green: 0.55, blue: 0.16, alpha: 1.0)
+    private var tintTimer: Timer?
 
-    private let glassBackdrop = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+    private let glassBackdrop = UIVisualEffectView(effect: nil)
     private let rotator = UIView()
     private let vinylSurface = LBVinylSurfaceView()
     private let frostedRings = LBFrostedDiscRingsView()
@@ -651,8 +661,8 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         glassBackdrop.layer.cornerCurve = .circular
         glassBackdrop.contentView.backgroundColor = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(white: 1.0, alpha: 0.10)
-                : UIColor(white: 1.0, alpha: 0.28)
+                ? UIColor(white: 0.0, alpha: 0.10)
+                : UIColor(white: 1.0, alpha: 0.10)
         }
         addSubview(glassBackdrop)
 
@@ -738,12 +748,12 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         previousCoverImageView.frame = coverView.bounds
         placeholderView.frame = coverView.bounds
         placeholderView.layer.cornerRadius = coverSide / 2.0
-        let spindleSide: CGFloat = 4.0
+        let spindleSide: CGFloat = 5.0
         spindleView.frame = CGRect(x: b.midX - spindleSide / 2.0, y: b.midY - spindleSide / 2.0,
                                    width: spindleSide, height: spindleSide)
         spindleView.layer.cornerRadius = spindleSide / 2.0
         let dotSide: CGFloat = 10.0
-        statusDot.frame = CGRect(x: b.width - dotSide - 3.0, y: b.height - dotSide - 3.0,
+        statusDot.frame = CGRect(x: b.width - dotSide - 1.0, y: b.height - dotSide - 1.0,
                                  width: dotSide, height: dotSide)
         statusDot.layer.cornerRadius = dotSide / 2.0
         layer.shadowPath = UIBezierPath(ovalIn: b).cgPath
@@ -799,6 +809,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     /// new cover or the placeholder fades in) so track changes do not
     /// flash the default disc label. Reduce Motion switches directly.
     func setCoverImage(_ image: UIImage?, animated: Bool = true) {
+        updateGlassTint(for: image, animated: animated)
         let old = coverImageView.image
         if old === image {
             coverImageView.isHidden = (image == nil)
@@ -840,7 +851,82 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         }
     }
 
+    /// Sample the cover's dominant hue for the transparent-glass platter
+    /// and cross-fade the tint so track changes do not snap colors.
+    private func updateGlassTint(for image: UIImage?, animated: Bool) {
+        let target = Self.dominantTint(of: image)
+            ?? UIColor(red: 0.96, green: 0.55, blue: 0.16, alpha: 1.0)
+        tintTimer?.invalidate()
+        tintTimer = nil
+        guard animated, !UIAccessibility.isReduceMotionEnabled, window != nil else {
+            glassTint = target
+            frostedRings.tint = target
+            return
+        }
+        let start = glassTint
+        var step = 0
+        let steps = 12
+        tintTimer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] timer in
+            guard let self = self else { timer.invalidate(); return }
+            step += 1
+            let t = CGFloat(step) / CGFloat(steps)
+            self.glassTint = Self.blend(start, target, t)
+            self.frostedRings.tint = self.glassTint
+            if step >= steps {
+                timer.invalidate()
+                self.tintTimer = nil
+            }
+        }
+    }
+
+    private static func blend(_ a: UIColor, _ b: UIColor, _ t: CGFloat) -> UIColor {
+        var ar: CGFloat = 0, ag: CGFloat = 0, ab: CGFloat = 0, aa: CGFloat = 0
+        var br: CGFloat = 0, bg: CGFloat = 0, bb: CGFloat = 0, ba: CGFloat = 0
+        a.getRed(&ar, green: &ag, blue: &ab, alpha: &aa)
+        b.getRed(&br, green: &bg, blue: &bb, alpha: &ba)
+        return UIColor(red: ar + (br - ar) * t, green: ag + (bg - ag) * t,
+                       blue: ab + (bb - ab) * t, alpha: 1.0)
+    }
+
+    /// Saturation-weighted circular hue average over a 24x24 downscale,
+    /// clamped so the platter is neither neon nor muddy. Near-grayscale
+    /// covers return nil (caller falls back to brand orange).
+    private static func dominantTint(of image: UIImage?) -> UIColor? {
+        guard let cg = image?.cgImage else { return nil }
+        let n = 24
+        var pixels = [UInt8](repeating: 0, count: n * n * 4)
+        guard let ctx = CGContext(data: &pixels, width: n, height: n,
+                                  bitsPerComponent: 8, bytesPerRow: n * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: n, height: n))
+        var hueX: CGFloat = 0, hueY: CGFloat = 0, weight: CGFloat = 0
+        var satSum: CGFloat = 0, briSum: CGFloat = 0
+        for i in 0..<(n * n) {
+            let r = CGFloat(pixels[i * 4]) / 255.0
+            let g = CGFloat(pixels[i * 4 + 1]) / 255.0
+            let b = CGFloat(pixels[i * 4 + 2]) / 255.0
+            var h: CGFloat = 0, sat: CGFloat = 0, bri: CGFloat = 0, a: CGFloat = 0
+            UIColor(red: r, green: g, blue: b, alpha: 1.0)
+                .getHue(&h, saturation: &sat, brightness: &bri, alpha: &a)
+            let w = sat * sat * (0.35 + 0.65 * bri)
+            hueX += cos(h * 2.0 * .pi) * w
+            hueY += sin(h * 2.0 * .pi) * w
+            weight += w
+            satSum += sat * w
+            briSum += bri * w
+        }
+        guard weight > 0.5 else { return nil }
+        var hue = atan2(hueY, hueX) / (2.0 * .pi)
+        if hue < 0 { hue += 1.0 }
+        let sat = min(0.82, max(0.38, satSum / weight))
+        let bri = min(0.95, max(0.58, briSum / weight))
+        return UIColor(hue: hue, saturation: sat, brightness: bri, alpha: 1.0)
+    }
+
     func setPlaying(_ playing: Bool) {
+        // Reduce Motion: never spin, keep the current angle.
+        let playing = playing && !UIAccessibility.isReduceMotionEnabled
         if playing {
             if !spinning {
                 spinning = true
@@ -1155,7 +1241,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             let old = floatingMaterial
             d.set(normalized, forKey: kLBFloatingMaterialKey)
             guard old != normalized else { return }
-            appendLog(normalized == kLBFloatingMaterialFrosted ? "悬浮球材质已切换为磨砂玻璃" : "悬浮球材质已切换为黑胶唱片")
+            appendLog(normalized == kLBFloatingMaterialFrosted ? "悬浮球材质已切换为透明玻璃唱片" : "悬浮球材质已切换为黑胶唱片")
             updateFloatingButtonAppearance()
             postStateChange()
         }
