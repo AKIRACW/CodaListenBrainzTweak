@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.1.2"
+let kLBVersion = "2.2.0"
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -200,31 +200,32 @@ private final class LBVinylSurfaceView: UIView {
         }
 
         // Fine, dense concentric grooves with subtle track-separator bands.
-        let grooveCount = 42
+        let grooveCount = 76
         for i in 0..<grooveCount {
             let t = CGFloat(i) / CGFloat(max(1, grooveCount - 1))
-            let r = radius * (0.50 + 0.465 * t)
+            let r = radius * (0.495 + 0.472 * t)
             let ring = UIBezierPath(ovalIn: CGRect(x: center.x - r, y: center.y - r,
                                                    width: r * 2.0, height: r * 2.0))
-            let isBand = i % 11 == 0
+            let isBand = i % 19 == 0
             if isBand {
-                ring.lineWidth = 0.72
-                UIColor(white: 1.0, alpha: 0.19).setStroke()
+                ring.lineWidth = 0.85
+                UIColor(white: 1.0, alpha: 0.16).setStroke()
             } else if i % 3 == 2 {
-                ring.lineWidth = 0.40
-                UIColor(white: 0.0, alpha: 0.28).setStroke()
+                ring.lineWidth = 0.32
+                UIColor(white: 0.0, alpha: 0.34).setStroke()
             } else {
-                ring.lineWidth = 0.42
-                UIColor(white: 1.0, alpha: i % 2 == 0 ? 0.11 : 0.055).setStroke()
+                ring.lineWidth = 0.34
+                UIColor(white: 1.0, alpha: i % 2 == 0 ? 0.10 : 0.045).setStroke()
             }
             ring.stroke()
         }
 
         // Soft diagonal gloss bands, like the translucent record reference.
+        // Only a faint sheen rotates with the disc; the main diagonal
+        // gloss lives in LBVinylGlossView outside the rotator so the light
+        // source stays fixed while the grooves spin underneath.
         drawGlossBand(ctx: ctx, center: center, radius: radius, angle: -CGFloat.pi / 4.0,
-                      peak: 0.34, alpha: 0.20, spread: 0.30)
-        drawGlossBand(ctx: ctx, center: center, radius: radius, angle: CGFloat.pi * 0.75,
-                      peak: 0.46, alpha: 0.07, spread: 0.26)
+                      peak: 0.34, alpha: 0.06, spread: 0.30)
 
         let innerHalo = UIBezierPath(ovalIn: CGRect(x: center.x - radius * 0.50,
                                                     y: center.y - radius * 0.50,
@@ -322,7 +323,7 @@ private final class LBFrostedDiscRingsView: UIView {
                                    endCenter: center, endRadius: radius, options: [])
         }
 
-        let count = 36
+        let count = 56
         for i in 0..<count {
             let t = CGFloat(i) / CGFloat(max(1, count - 1))
             let r = radius * (0.50 + 0.455 * t)
@@ -483,6 +484,70 @@ private final class LBGlassSheenView: UIView {
     }
 }
 
+
+/// Fixed diagonal gloss + rim light for the vinyl material. Kept outside
+/// the rotator so highlights do not spin with the disc.
+private final class LBVinylGlossView: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        let side = min(bounds.width, bounds.height)
+        guard side > 0 else { return }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let radius = side / 2.0
+        let circle = UIBezierPath(ovalIn: CGRect(x: center.x - radius, y: center.y - radius,
+                                                 width: radius * 2.0, height: radius * 2.0))
+        ctx.saveGState()
+        circle.addClip()
+        // Two soft diagonal light bands (upper-left key light, faint bounce).
+        for (angle, peak, alpha, spread) in [(-CGFloat.pi / 4.0, CGFloat(0.32), CGFloat(0.26), CGFloat(0.30)),
+                                             (CGFloat.pi * 0.75, CGFloat(0.44), CGFloat(0.09), CGFloat(0.26))] {
+            ctx.saveGState()
+            ctx.translateBy(x: center.x, y: center.y)
+            ctx.rotate(by: angle)
+            let colors = [
+                UIColor(white: 1.0, alpha: 0.0).cgColor,
+                UIColor(white: 1.0, alpha: 0.0).cgColor,
+                UIColor(white: 1.0, alpha: alpha).cgColor,
+                UIColor(white: 1.0, alpha: 0.0).cgColor,
+                UIColor(white: 1.0, alpha: 0.0).cgColor
+            ] as CFArray
+            let locations: [CGFloat] = [0.0, max(0.0, peak - spread), peak,
+                                        min(1.0, peak + spread), 1.0]
+            if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                     colors: colors, locations: locations) {
+                ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: -radius),
+                                       end: CGPoint(x: 0, y: radius), options: [])
+            }
+            ctx.restoreGState()
+        }
+        // Edge translucency: light catching the bevel, strongest top-left.
+        ctx.saveGState()
+        ctx.setLineCap(.round)
+        ctx.setStrokeColor(UIColor(white: 1.0, alpha: 0.55).cgColor)
+        ctx.setLineWidth(1.4)
+        ctx.addArc(center: center, radius: radius - 0.9,
+                   startAngle: -CGFloat.pi * 0.95, endAngle: -CGFloat.pi * 0.45, clockwise: false)
+        ctx.strokePath()
+        ctx.setStrokeColor(UIColor(white: 1.0, alpha: 0.20).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.addArc(center: center, radius: radius - 0.9,
+                   startAngle: CGFloat.pi * 0.05, endAngle: CGFloat.pi * 0.45, clockwise: false)
+        ctx.strokePath()
+        ctx.restoreGState()
+        ctx.restoreGState()
+    }
+}
+
 private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     static let diameter: CGFloat = 64.0
     private static let spinDuration: CFTimeInterval = 5.0
@@ -502,6 +567,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     private let vinylSurface = LBVinylSurfaceView()
     private let frostedRings = LBFrostedDiscRingsView()
     private let sheenView = LBGlassSheenView()
+    private let vinylGloss = LBVinylGlossView()
     private let coverView = UIView()
     private let coverImageView = UIImageView()
     private let placeholderView = LBDiscPlaceholderView()
@@ -512,9 +578,9 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         super.init(frame: frame)
         backgroundColor = .clear
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.30
-        layer.shadowRadius = 12.0
-        layer.shadowOffset = CGSize(width: 0, height: 5)
+        layer.shadowOpacity = 0.42
+        layer.shadowRadius = 14.0
+        layer.shadowOffset = CGSize(width: 0, height: 6)
         clipsToBounds = false
         accessibilityLabel = "ListenBrainz 唱片悬浮球"
         accessibilityHint = "点击打开 ListenBrainz 播放上报设置，可拖动"
@@ -538,7 +604,10 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
 
         rotator.addSubview(vinylSurface)
         rotator.addSubview(frostedRings)
-        rotator.addSubview(sheenView)
+        // Fixed-light overlays sit outside the rotator: grooves and cover
+        // spin, highlights stay put like a real record under a lamp.
+        addSubview(vinylGloss)
+        addSubview(sheenView)
 
         coverView.backgroundColor = .clear
         coverView.clipsToBounds = true
@@ -554,7 +623,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
 
         spindleView.backgroundColor = UIColor(white: 0.06, alpha: 0.92)
         spindleView.layer.borderWidth = 0.6
-        spindleView.layer.borderColor = UIColor(white: 1.0, alpha: 0.65).cgColor
+        spindleView.layer.borderColor = UIColor(white: 1.0, alpha: 0.85).cgColor
         spindleView.isUserInteractionEnabled = false
         rotator.addSubview(spindleView)
 
@@ -590,7 +659,8 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         rotator.layer.cornerRadius = side / 2.0
         vinylSurface.frame = rotator.bounds
         frostedRings.frame = rotator.bounds
-        sheenView.frame = rotator.bounds
+        vinylGloss.frame = b
+        sheenView.frame = b
         let coverSide = side * 0.44
         coverView.frame = CGRect(x: b.midX - coverSide / 2.0, y: b.midY - coverSide / 2.0,
                                  width: coverSide, height: coverSide)
@@ -598,7 +668,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         coverImageView.frame = coverView.bounds
         placeholderView.frame = coverView.bounds
         placeholderView.layer.cornerRadius = coverSide / 2.0
-        let spindleSide: CGFloat = 3.0
+        let spindleSide: CGFloat = 4.0
         spindleView.frame = CGRect(x: b.midX - spindleSide / 2.0, y: b.midY - spindleSide / 2.0,
                                    width: spindleSide, height: spindleSide)
         spindleView.layer.cornerRadius = spindleSide / 2.0
@@ -620,6 +690,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         material = normalized
         let isVinyl = normalized == kLBFloatingMaterialVinyl
         vinylSurface.isHidden = !isVinyl
+        vinylGloss.isHidden = !isVinyl
         frostedRings.isHidden = isVinyl
         sheenView.isHidden = isVinyl
         glassBackdrop.isHidden = isVinyl

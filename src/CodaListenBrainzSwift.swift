@@ -440,28 +440,54 @@ struct CodaLBRootView: View {
 
     private var dataSection: some View {
         Section("收听数据") {
-            NavigationLink {
+            dataEntry(title: "收听记录", english: "Listens", icon: "list.bullet.rectangle",
+                      detail: "最近收听与正在播放，可标记 Love / Hate") {
+                CodaLBListensView()
+            }
+            dataEntry(title: "收听洞察", english: "Stats", icon: "chart.bar.xaxis",
+                      detail: "收听统计、排行、封面与趋势") {
                 CodaLBStatsView()
-            } label: {
-                HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(LBTheme.logoTile)
-                            .frame(width: 38, height: 38)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .stroke(Color.primary.opacity(0.10), lineWidth: 0.8)
-                            )
-                        ListenBrainzMarkView()
-                            .frame(width: 19, height: 21)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("收听洞察")
-                            .font(.body.weight(.semibold))
-                        Text("按 ListenBrainz 完整样式查看收听统计、排行、封面与趋势")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+            }
+            dataEntry(title: "品味", english: "Taste", icon: "heart.text.square",
+                      detail: "标记为 Loved / Hated 的歌曲") {
+                CodaLBTasteView()
+            }
+            dataEntry(title: "歌单", english: "Playlists", icon: "music.note.list",
+                      detail: "我的歌单与曲目") {
+                CodaLBPlaylistsView(createdFor: false)
+            }
+            dataEntry(title: "为你制作", english: "Created for You", icon: "sparkles",
+                      detail: "ListenBrainz 为你生成的歌单") {
+                CodaLBPlaylistsView(createdFor: true)
+            }
+        }
+    }
+
+    private func dataEntry<Destination: View>(title: String, english: String, icon: String,
+                                              detail: String,
+                                              @ViewBuilder destination: () -> Destination) -> some View {
+        NavigationLink {
+            destination()
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(LBTheme.logoTile)
+                        .frame(width: 38, height: 38)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(Color.primary.opacity(0.10), lineWidth: 0.8)
+                        )
+                    Image(systemName: icon)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(title) \(english)")
+                        .font(.body.weight(.semibold))
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -2446,6 +2472,832 @@ private struct LBArtworkView: View {
         }
     }
 }
+
+// MARK: - Dashboard (Listens / Taste / Playlists / Created for You)
+
+private func lbRelativeTime(_ ts: Int) -> String {
+    guard ts > 0 else { return "" }
+    let seconds = Int(Date().timeIntervalSince1970) - ts
+    if seconds < 60 { return "刚刚" }
+    if seconds < 3600 { return "\(seconds / 60) 分钟前" }
+    if seconds < 86400 { return "\(seconds / 3600) 小时前" }
+    if seconds < 86400 * 30 { return "\(seconds / 86400) 天前" }
+    return lbListenTime(ts)
+}
+
+private func lbStripHTML(_ html: String) -> String {
+    var text = html
+    for tag in ["<p>", "</p>", "<br>", "<br/>", "<br />"] {
+        text = text.replacingOccurrences(of: tag, with: "\n")
+    }
+    while let open = text.range(of: "<"), let close = text.range(of: ">", range: open.lowerBound..<text.endIndex) {
+        text.removeSubrange(open.lowerBound..<close.upperBound)
+    }
+    return text
+        .replacingOccurrences(of: "&amp;", with: "&")
+        .replacingOccurrences(of: "&quot;", with: "\"")
+        .replacingOccurrences(of: "&#39;", with: "'")
+        .components(separatedBy: .newlines)
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty }
+        .joined(separator: "\n")
+}
+
+private struct LBTrackItem: Identifiable, Hashable {
+    let id: String
+    var track: String
+    var artist: String
+    var release: String
+    var listenedAt: Int = 0
+    var recordingMSID: String = ""
+    var recordingMBID: String = ""
+    var releaseMBID: String = ""
+    var coverURL: String? = nil
+    var durationMillis: Int = 0
+
+    var feedbackKey: String {
+        if !recordingMBID.isEmpty { return "mbid:\(recordingMBID.lowercased())" }
+        if !recordingMSID.isEmpty { return "msid:\(recordingMSID.lowercased())" }
+        return "name:\(track.lowercased())|\(artist.lowercased())"
+    }
+}
+
+private struct LBPlaylistItem: Identifiable, Hashable {
+    let id: String // playlist mbid
+    var title: String
+    var creator: String
+    var annotation: String
+    var dateText: String
+    var trackCount: Int? = nil
+}
+
+private enum LBAPIError: LocalizedError {
+    case http(Int, String)
+    case badResponse
+    case noIdentity
+    var errorDescription: String? {
+        switch self {
+        case .http(let code, let message):
+            return message.isEmpty ? "ListenBrainz 请求失败（HTTP \(code)）" : "ListenBrainz 请求失败（HTTP \(code)）：\(message)"
+        case .badResponse:
+            return "ListenBrainz 返回了无法解析的数据"
+        case .noIdentity:
+            return "这首歌没有 recording MBID/MSID，元数据查询也没匹配到，无法标记"
+        }
+    }
+}
+
+/// Minimal ListenBrainz API client for the dashboard pages. Token is only
+/// sent in the Authorization header and never logged.
+private enum LBAPI {
+    private static let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15.0
+        cfg.timeoutIntervalForResource = 30.0
+        return URLSession(configuration: cfg)
+    }()
+
+    static func request(path: String, query: [URLQueryItem] = [], method: String = "GET",
+                        body: [String: Any]? = nil, token: String) async throws -> [String: Any] {
+        var comps = URLComponents(string: "https://api.listenbrainz.org" + path)
+        if !query.isEmpty { comps?.queryItems = query }
+        guard let url = comps?.url else { throw LBAPIError.badResponse }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("CodaListenBrainzTweak/\(kLBVersion)", forHTTPHeaderField: "User-Agent")
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanToken.isEmpty {
+            req.setValue("Token \(cleanToken)", forHTTPHeaderField: "Authorization")
+        }
+        if let body = body {
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        var lastError: Error?
+        for attempt in 0..<3 {
+            do {
+                let (data, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { throw LBAPIError.badResponse }
+                // Respect the rate limit: if this was the last allowed
+                // request in the window, wait for the reset before any
+                // follow-up call the caller makes.
+                if let remaining = http.value(forHTTPHeaderField: "X-RateLimit-Remaining"),
+                   Int(remaining) == 0,
+                   let resetIn = http.value(forHTTPHeaderField: "X-RateLimit-Reset-In"),
+                   let seconds = Double(resetIn), seconds > 0, seconds <= 10 {
+                    try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                }
+                if http.statusCode == 429 || (500..<600).contains(http.statusCode), attempt < 2 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_000_000_000)
+                    continue
+                }
+                guard (200..<300).contains(http.statusCode) else {
+                    var message = ""
+                    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        message = (obj["error"] as? String) ?? ""
+                    }
+                    throw LBAPIError.http(http.statusCode, message)
+                }
+                if data.isEmpty { return [:] }
+                guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw LBAPIError.badResponse
+                }
+                return obj
+            } catch let error as LBAPIError {
+                throw error
+            } catch {
+                lastError = error
+                if attempt < 2 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_000_000_000)
+                }
+            }
+        }
+        throw lastError ?? LBAPIError.badResponse
+    }
+
+    static func encodedUser(_ user: String) -> String {
+        user.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? user
+    }
+
+    /// Parse one listen object (listens / playing-now payloads).
+    static func parseListen(_ raw: [String: Any], occurrence: Int = 0) -> LBTrackItem? {
+        let meta = raw["track_metadata"] as? [String: Any] ?? [:]
+        let info = meta["additional_info"] as? [String: Any] ?? [:]
+        let mapping = meta["mbid_mapping"] as? [String: Any] ?? [:]
+        let track = (meta["track_name"] as? String) ?? ""
+        let artist = (meta["artist_name"] as? String) ?? ""
+        guard !track.isEmpty || !artist.isEmpty else { return nil }
+        let release = (meta["release_name"] as? String) ?? ""
+        let listenedAt = Int(lbDouble(raw["listened_at"]))
+        let msid = (raw["recording_msid"] as? String)
+            ?? (meta["recording_msid"] as? String)
+            ?? (info["recording_msid"] as? String) ?? ""
+        let mbid = (mapping["recording_mbid"] as? String)
+            ?? (meta["recording_mbid"] as? String)
+            ?? (info["recording_mbid"] as? String)
+            ?? (meta["track_mbid"] as? String)
+            ?? (info["track_mbid"] as? String) ?? ""
+        let releaseMBID = (mapping["release_mbid"] as? String)
+            ?? (meta["release_mbid"] as? String)
+            ?? (info["release_mbid"] as? String) ?? ""
+        var cover: String? = nil
+        if let caaRelease = mapping["caa_release_mbid"] as? String, !caaRelease.isEmpty {
+            cover = "https://coverartarchive.org/release/\(caaRelease)/front-250"
+        } else if !releaseMBID.isEmpty {
+            cover = "https://coverartarchive.org/release/\(releaseMBID)/front-250"
+        }
+        let id = "\(listenedAt)|\(msid)|\(mbid)|\(track.count):\(track)|\(artist.count):\(artist)#\(occurrence)"
+        return LBTrackItem(id: id, track: track, artist: artist, release: release,
+                           listenedAt: listenedAt, recordingMSID: msid,
+                           recordingMBID: mbid, releaseMBID: releaseMBID, coverURL: cover)
+    }
+
+    /// Batch feedback lookup. Returns score by lowercased mbid/msid.
+    static func feedbackScores(user: String, items: [LBTrackItem], token: String) async -> [String: Int] {
+        let msids = Array(Set(items.map { $0.recordingMSID.lowercased() }.filter { !$0.isEmpty }))
+        let mbids = Array(Set(items.map { $0.recordingMBID.lowercased() }.filter { !$0.isEmpty }))
+        guard !msids.isEmpty || !mbids.isEmpty else { return [:] }
+        var body: [String: Any] = [:]
+        if !msids.isEmpty { body["recording_msids"] = msids }
+        if !mbids.isEmpty { body["recording_mbids"] = mbids }
+        guard let root = try? await request(
+            path: "/1/feedback/user/\(encodedUser(user))/get-feedback-for-recordings",
+            method: "POST", body: body, token: token) else { return [:] }
+        var scores: [String: Int] = [:]
+        for entry in (root["feedback"] as? [[String: Any]]) ?? [] {
+            let score = Int(lbDouble(entry["score"]))
+            if let mbid = entry["recording_mbid"] as? String, !mbid.isEmpty {
+                scores["mbid:\(mbid.lowercased())"] = score
+            }
+            if let msid = entry["recording_msid"] as? String, !msid.isEmpty {
+                scores["msid:\(msid.lowercased())"] = score
+            }
+        }
+        return scores
+    }
+
+    /// Submit love/hate/clear. Feedback accepts recording_mbid OR
+    /// recording_msid; when a listen has neither, resolve the MBID through
+    /// the metadata lookup first and fail loudly if that finds nothing.
+    static func submitFeedback(item: LBTrackItem, score: Int, token: String) async throws {
+        var mbid = item.recordingMBID
+        let msid = item.recordingMSID
+        if mbid.isEmpty && msid.isEmpty {
+            var query = [
+                URLQueryItem(name: "artist_name", value: item.artist),
+                URLQueryItem(name: "recording_name", value: item.track)
+            ]
+            if !item.release.isEmpty {
+                query.append(URLQueryItem(name: "release_name", value: item.release))
+            }
+            let root = try await request(path: "/1/metadata/lookup/", query: query, token: token)
+            mbid = (root["recording_mbid"] as? String) ?? ""
+            if mbid.isEmpty { throw LBAPIError.noIdentity }
+        }
+        var body: [String: Any] = ["score": score]
+        if !mbid.isEmpty { body["recording_mbid"] = mbid }
+        if !msid.isEmpty { body["recording_msid"] = msid }
+        _ = try await request(path: "/1/feedback/recording-feedback",
+                              method: "POST", body: body, token: token)
+    }
+
+    static func parsePlaylist(_ raw: [String: Any]) -> LBPlaylistItem? {
+        let playlist = raw["playlist"] as? [String: Any] ?? raw
+        let identifier = (playlist["identifier"] as? String) ?? ""
+        let mbid = identifier.split(separator: "/").last.map(String.init) ?? ""
+        guard !mbid.isEmpty else { return nil }
+        let ext = (playlist["extension"] as? [String: Any])?["https://musicbrainz.org/doc/jspf#playlist"] as? [String: Any] ?? [:]
+        let tracks = playlist["track"] as? [[String: Any]] ?? []
+        let dateRaw = (ext["last_modified_at"] as? String) ?? (playlist["date"] as? String) ?? ""
+        return LBPlaylistItem(
+            id: mbid,
+            title: (playlist["title"] as? String) ?? "未命名歌单",
+            creator: (playlist["creator"] as? String) ?? "",
+            annotation: lbStripHTML((playlist["annotation"] as? String) ?? ""),
+            dateText: String(dateRaw.prefix(10)),
+            trackCount: tracks.isEmpty ? nil : tracks.count)
+    }
+
+    static func parsePlaylistTracks(_ root: [String: Any]) -> [LBTrackItem] {
+        let playlist = root["playlist"] as? [String: Any] ?? [:]
+        let tracks = playlist["track"] as? [[String: Any]] ?? []
+        return tracks.enumerated().compactMap { index, raw in
+            let title = (raw["title"] as? String) ?? ""
+            let creator = (raw["creator"] as? String) ?? ""
+            guard !title.isEmpty || !creator.isEmpty else { return nil }
+            let identifiers = raw["identifier"] as? [String] ?? []
+            let mbid = identifiers.first?.split(separator: "/").last.map(String.init) ?? ""
+            let ext = (raw["extension"] as? [String: Any])?["https://musicbrainz.org/doc/jspf#track"] as? [String: Any] ?? [:]
+            let additional = ext["additional_metadata"] as? [String: Any] ?? [:]
+            let caaRelease = (additional["caa_release_mbid"] as? String) ?? ""
+            return LBTrackItem(
+                id: "pl:\(index)|\(mbid)|\(title.count):\(title)",
+                track: title, artist: creator,
+                release: (raw["album"] as? String) ?? "",
+                recordingMBID: mbid,
+                releaseMBID: caaRelease,
+                coverURL: caaRelease.isEmpty ? nil : "https://coverartarchive.org/release/\(caaRelease)/front-250",
+                durationMillis: Int(lbDouble(raw["duration"])))
+        }
+    }
+}
+
+private struct LBTrackRow: View {
+    let item: LBTrackItem
+    var subtitle: String? = nil
+    var body: some View {
+        HStack(spacing: 12) {
+            LBArtworkView(source: item.coverURL,
+                          query: "\(item.artist) \(item.release.isEmpty ? item.track : item.release)",
+                          kind: .album, corner: 8,
+                          artist: item.artist, release: item.release, track: item.track,
+                          fallbackTitle: item.release.isEmpty ? item.track : item.release,
+                          fallbackSubtitle: item.artist)
+                .frame(width: 48, height: 48)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.track.isEmpty ? "未知曲目" : item.track)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Text(item.artist.isEmpty ? "未知歌手" : item.artist)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if let subtitle = subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct LBEmptyAccountView: View {
+    let title: String
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "person.crop.circle.badge.questionmark")
+                .font(.system(size: 36))
+                .foregroundStyle(.secondary)
+            Text("尚未配置账号")
+                .font(.headline)
+            Text("先在设置页校验并保存 Token，\(title)会显示你的 ListenBrainz 数据。")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Shared account snapshot + generation guard for dashboard pages.
+@MainActor
+private final class LBDashboardContext: ObservableObject {
+    let user: String
+    let token: String
+    let generation: Int
+    init() {
+        user = LBManager.userName.trimmingCharacters(in: .whitespacesAndNewlines)
+        token = LBManager.token.trimmingCharacters(in: .whitespacesAndNewlines)
+        generation = LBManager.accountGeneration
+    }
+    var hasUser: Bool { !user.isEmpty }
+    var hasToken: Bool { !token.isEmpty }
+    var isCurrent: Bool {
+        LBManager.accountGeneration == generation
+            && LBManager.userName.trimmingCharacters(in: .whitespacesAndNewlines) == user
+    }
+}
+
+// MARK: Listens
+
+@MainActor
+private final class LBListensModel: ObservableObject {
+    @Published var playingNow: LBTrackItem?
+    @Published var items: [LBTrackItem] = []
+    @Published var scores: [String: Int] = [:]
+    @Published var isLoading = false
+    @Published var isLoadingMore = false
+    @Published var canLoadMore = true
+    @Published var errorMessage: String?
+    @Published var feedbackError: String?
+    private var seenIDs: Set<String> = []
+    private var oldestTs: Int?
+    let context = LBDashboardContext()
+
+    func load() async {
+        guard context.hasUser, !isLoading else { return }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            async let nowRoot = LBAPI.request(
+                path: "/1/user/\(LBAPI.encodedUser(context.user))/playing-now", token: context.token)
+            let page = try await fetchPage(maxTs: nil)
+            if let root = try? await nowRoot {
+                let payload = root["payload"] as? [String: Any] ?? [:]
+                let listens = payload["listens"] as? [[String: Any]] ?? []
+                if context.isCurrent {
+                    playingNow = listens.first.flatMap { LBAPI.parseListen($0) }
+                }
+            }
+            guard context.isCurrent else { return }
+            items = page
+            seenIDs = Set(page.map { $0.id })
+            oldestTs = page.map { $0.listenedAt }.filter { $0 > 0 }.min()
+            canLoadMore = page.count >= 50
+            await refreshScores(for: page)
+        } catch {
+            if context.isCurrent {
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+
+    func loadMore() async {
+        guard context.hasUser, canLoadMore, !isLoadingMore, let oldest = oldestTs else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        do {
+            // max_ts is exclusive (< max_ts), so oldest+1 re-includes the
+            // boundary second; duplicates are dropped by id.
+            let page = try await fetchPage(maxTs: oldest + 1)
+            guard context.isCurrent else { return }
+            let fresh = page.filter { !seenIDs.contains($0.id) }
+            seenIDs.formUnion(fresh.map { $0.id })
+            items.append(contentsOf: fresh)
+            if let newOldest = page.map({ $0.listenedAt }).filter({ $0 > 0 }).min() {
+                oldestTs = min(oldest, newOldest)
+            }
+            canLoadMore = page.count >= 50 && !fresh.isEmpty
+            await refreshScores(for: fresh)
+        } catch {
+            if context.isCurrent {
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+
+    private func fetchPage(maxTs: Int?) async throws -> [LBTrackItem] {
+        var query = [URLQueryItem(name: "count", value: "50")]
+        if let maxTs = maxTs { query.append(URLQueryItem(name: "max_ts", value: String(maxTs))) }
+        let root = try await LBAPI.request(
+            path: "/1/user/\(LBAPI.encodedUser(context.user))/listens",
+            query: query, token: context.token)
+        let payload = root["payload"] as? [String: Any] ?? [:]
+        let raw = payload["listens"] as? [[String: Any]] ?? []
+        var occurrence: [String: Int] = [:]
+        return raw.compactMap { entry in
+            guard let item = LBAPI.parseListen(entry) else { return nil }
+            let n = occurrence[item.id, default: 0]
+            occurrence[item.id] = n + 1
+            return n == 0 ? item : LBAPI.parseListen(entry, occurrence: n)
+        }
+    }
+
+    private func refreshScores(for newItems: [LBTrackItem]) async {
+        let fetched = await LBAPI.feedbackScores(user: context.user, items: newItems, token: context.token)
+        guard context.isCurrent else { return }
+        for (key, value) in fetched { scores[key] = value }
+    }
+
+    func score(for item: LBTrackItem) -> Int {
+        if !item.recordingMBID.isEmpty, let s = scores["mbid:\(item.recordingMBID.lowercased())"] { return s }
+        if !item.recordingMSID.isEmpty, let s = scores["msid:\(item.recordingMSID.lowercased())"] { return s }
+        return scores[item.feedbackKey] ?? 0
+    }
+
+    func toggle(item: LBTrackItem, target: Int) {
+        guard context.hasToken else {
+            feedbackError = "未配置 Token，无法标记 Love/Hate"
+            return
+        }
+        let previous = score(for: item)
+        let next = previous == target ? 0 : target
+        scores[item.feedbackKey] = next
+        if !item.recordingMBID.isEmpty { scores["mbid:\(item.recordingMBID.lowercased())"] = next }
+        if !item.recordingMSID.isEmpty { scores["msid:\(item.recordingMSID.lowercased())"] = next }
+        let token = context.token
+        Task {
+            do {
+                try await LBAPI.submitFeedback(item: item, score: next, token: token)
+            } catch {
+                guard context.isCurrent else { return }
+                scores[item.feedbackKey] = previous
+                if !item.recordingMBID.isEmpty { scores["mbid:\(item.recordingMBID.lowercased())"] = previous }
+                if !item.recordingMSID.isEmpty { scores["msid:\(item.recordingMSID.lowercased())"] = previous }
+                feedbackError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct CodaLBListensView: View {
+    @StateObject private var model = LBListensModel()
+
+    var body: some View {
+        Group {
+            if !model.context.hasUser {
+                LBEmptyAccountView(title: "收听记录")
+            } else {
+                List {
+                    if let now = model.playingNow {
+                        Section("正在播放") {
+                            LBTrackRow(item: now, subtitle: now.release)
+                        }
+                    }
+                    if !model.context.hasToken {
+                        Section {
+                            Label("未配置 Token：可以浏览记录，但 Love/Hate 标记已禁用。", systemImage: "lock")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Section("最近收听") {
+                        ForEach(model.items) { item in
+                            HStack(spacing: 8) {
+                                LBTrackRow(item: item,
+                                           subtitle: [item.release, lbRelativeTime(item.listenedAt)]
+                                               .filter { !$0.isEmpty }.joined(separator: " · "))
+                                feedbackButtons(item)
+                            }
+                        }
+                        if model.items.isEmpty && !model.isLoading {
+                            Text(model.errorMessage ?? "暂无收听记录")
+                                .foregroundStyle(.secondary)
+                        }
+                        if model.canLoadMore && !model.items.isEmpty {
+                            Button(model.isLoadingMore ? "加载中…" : "加载更多") {
+                                Task { await model.loadMore() }
+                            }
+                            .disabled(model.isLoadingMore)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                        }
+                    }
+                }
+                .overlay {
+                    if model.isLoading && model.items.isEmpty { ProgressView() }
+                }
+                .refreshable { await model.load() }
+            }
+        }
+        .navigationTitle("收听记录 Listens")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { if model.items.isEmpty { await model.load() } }
+        .alert("标记失败", isPresented: Binding(
+            get: { model.feedbackError != nil },
+            set: { if !$0 { model.feedbackError = nil } }
+        )) {
+            Button("好", role: .cancel) { model.feedbackError = nil }
+        } message: {
+            Text(model.feedbackError ?? "")
+        }
+    }
+
+    @ViewBuilder
+    private func feedbackButtons(_ item: LBTrackItem) -> some View {
+        let score = model.score(for: item)
+        HStack(spacing: 4) {
+            Button {
+                model.toggle(item: item, target: 1)
+            } label: {
+                Image(systemName: score == 1 ? "heart.fill" : "heart")
+                    .foregroundStyle(score == 1 ? Color.red : Color.secondary)
+            }
+            .buttonStyle(.borderless)
+            .disabled(!model.context.hasToken)
+            .accessibilityLabel(score == 1 ? "取消 Love" : "标记 Love")
+            Button {
+                model.toggle(item: item, target: -1)
+            } label: {
+                Image(systemName: score == -1 ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+                    .foregroundStyle(score == -1 ? Color.orange : Color.secondary)
+            }
+            .buttonStyle(.borderless)
+            .disabled(!model.context.hasToken)
+            .accessibilityLabel(score == -1 ? "取消 Hate" : "标记 Hate")
+        }
+    }
+}
+
+// MARK: Taste
+
+@MainActor
+private final class LBTasteModel: ObservableObject {
+    @Published var score: Int = 1
+    @Published var items: [LBTrackItem] = []
+    @Published var totalCount = 0
+    @Published var isLoading = false
+    @Published var canLoadMore = false
+    @Published var errorMessage: String?
+    private var offset = 0
+    let context = LBDashboardContext()
+
+    func load(reset: Bool) async {
+        guard context.hasUser, !isLoading else { return }
+        isLoading = true
+        if reset { offset = 0; errorMessage = nil }
+        defer { isLoading = false }
+        do {
+            let root = try await LBAPI.request(
+                path: "/1/feedback/user/\(LBAPI.encodedUser(context.user))/get-feedback",
+                query: [URLQueryItem(name: "score", value: String(score)),
+                        URLQueryItem(name: "count", value: "50"),
+                        URLQueryItem(name: "offset", value: String(offset))],
+                token: context.token)
+            guard context.isCurrent else { return }
+            totalCount = Int(lbDouble(root["total_count"]))
+            let entries = root["feedback"] as? [[String: Any]] ?? []
+            let parsed: [LBTrackItem] = entries.enumerated().map { index, entry in
+                if let meta = entry["track_metadata"] as? [String: Any] {
+                    var raw: [String: Any] = ["track_metadata": meta]
+                    raw["recording_msid"] = entry["recording_msid"]
+                    if var item = LBAPI.parseListen(raw, occurrence: offset + index) {
+                        if item.recordingMBID.isEmpty {
+                            item.recordingMBID = (entry["recording_mbid"] as? String) ?? ""
+                        }
+                        item.listenedAt = Int(lbDouble(entry["created"]))
+                        return item
+                    }
+                }
+                let mbid = (entry["recording_mbid"] as? String) ?? ""
+                let msid = (entry["recording_msid"] as? String) ?? ""
+                return LBTrackItem(id: "taste:\(offset + index)|\(mbid)|\(msid)",
+                                   track: mbid.isEmpty ? "未知曲目" : "Recording \(mbid.prefix(8))…",
+                                   artist: "", release: "",
+                                   listenedAt: Int(lbDouble(entry["created"])),
+                                   recordingMSID: msid, recordingMBID: mbid)
+            }
+            if reset { items = parsed } else { items.append(contentsOf: parsed) }
+            offset += entries.count
+            canLoadMore = offset < totalCount && !entries.isEmpty
+        } catch {
+            if context.isCurrent {
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct CodaLBTasteView: View {
+    @StateObject private var model = LBTasteModel()
+
+    var body: some View {
+        Group {
+            if !model.context.hasUser {
+                LBEmptyAccountView(title: "品味")
+            } else {
+                List {
+                    Section {
+                        Picker("品味", selection: $model.score) {
+                            Text("❤️ Loved").tag(1)
+                            Text("👎 Hated").tag(-1)
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: model.score) { _ in
+                            Task { await model.load(reset: true) }
+                        }
+                        Text("共 \(model.totalCount) 首")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Section {
+                        ForEach(model.items) { item in
+                            LBTrackRow(item: item,
+                                       subtitle: [item.release,
+                                                  item.listenedAt > 0 ? lbRelativeTime(item.listenedAt) : ""]
+                                           .filter { !$0.isEmpty }.joined(separator: " · "))
+                        }
+                        if model.items.isEmpty && !model.isLoading {
+                            Text(model.errorMessage ?? (model.score == 1 ? "还没有标记 Loved 的歌曲" : "还没有标记 Hated 的歌曲"))
+                                .foregroundStyle(.secondary)
+                        }
+                        if model.canLoadMore {
+                            Button(model.isLoading ? "加载中…" : "加载更多") {
+                                Task { await model.load(reset: false) }
+                            }
+                            .disabled(model.isLoading)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                        }
+                    }
+                }
+                .overlay { if model.isLoading && model.items.isEmpty { ProgressView() } }
+                .refreshable { await model.load(reset: true) }
+            }
+        }
+        .navigationTitle("品味 Taste")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { if model.items.isEmpty { await model.load(reset: true) } }
+    }
+}
+
+// MARK: Playlists / Created for You
+
+@MainActor
+private final class LBPlaylistsModel: ObservableObject {
+    @Published var playlists: [LBPlaylistItem] = []
+    @Published var totalCount = 0
+    @Published var isLoading = false
+    @Published var canLoadMore = false
+    @Published var errorMessage: String?
+    private var offset = 0
+    let createdFor: Bool
+    let context = LBDashboardContext()
+
+    init(createdFor: Bool) { self.createdFor = createdFor }
+
+    func load(reset: Bool) async {
+        guard context.hasUser, !isLoading else { return }
+        isLoading = true
+        if reset { offset = 0; errorMessage = nil }
+        defer { isLoading = false }
+        let suffix = createdFor ? "/playlists/createdfor" : "/playlists"
+        do {
+            let root = try await LBAPI.request(
+                path: "/1/user/\(LBAPI.encodedUser(context.user))\(suffix)",
+                query: [URLQueryItem(name: "count", value: "25"),
+                        URLQueryItem(name: "offset", value: String(offset))],
+                token: context.token)
+            guard context.isCurrent else { return }
+            totalCount = Int(lbDouble(root["playlist_count"]))
+            let raw = root["playlists"] as? [[String: Any]] ?? []
+            let parsed = raw.compactMap { LBAPI.parsePlaylist($0) }
+            if reset { playlists = parsed } else { playlists.append(contentsOf: parsed) }
+            offset += raw.count
+            canLoadMore = offset < totalCount && !raw.isEmpty
+        } catch {
+            if context.isCurrent {
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct CodaLBPlaylistsView: View {
+    let createdFor: Bool
+    @StateObject private var model: LBPlaylistsModel
+
+    init(createdFor: Bool) {
+        self.createdFor = createdFor
+        _model = StateObject(wrappedValue: LBPlaylistsModel(createdFor: createdFor))
+    }
+
+    var body: some View {
+        Group {
+            if !model.context.hasUser {
+                LBEmptyAccountView(title: createdFor ? "为你制作" : "歌单")
+            } else {
+                List {
+                    Section {
+                        Text("共 \(model.totalCount) 个歌单")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Section {
+                        ForEach(model.playlists) { playlist in
+                            NavigationLink {
+                                CodaLBPlaylistDetailView(playlist: playlist, context: model.context)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(playlist.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(2)
+                                    Text([playlist.creator, playlist.dateText]
+                                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    if !playlist.annotation.isEmpty {
+                                        Text(playlist.annotation)
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                        if model.playlists.isEmpty && !model.isLoading {
+                            Text(model.errorMessage ?? (createdFor ? "暂无为你制作的歌单" : "暂无歌单"))
+                                .foregroundStyle(.secondary)
+                        }
+                        if model.canLoadMore {
+                            Button(model.isLoading ? "加载中…" : "加载更多") {
+                                Task { await model.load(reset: false) }
+                            }
+                            .disabled(model.isLoading)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                        }
+                    }
+                }
+                .overlay { if model.isLoading && model.playlists.isEmpty { ProgressView() } }
+                .refreshable { await model.load(reset: true) }
+            }
+        }
+        .navigationTitle(createdFor ? "为你制作 Created for You" : "歌单 Playlists")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { if model.playlists.isEmpty { await model.load(reset: true) } }
+    }
+}
+
+private struct CodaLBPlaylistDetailView: View {
+    let playlist: LBPlaylistItem
+    let context: LBDashboardContext
+    @State private var tracks: [LBTrackItem] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        List {
+            if !playlist.annotation.isEmpty {
+                Section {
+                    Text(playlist.annotation)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Section("曲目（\(tracks.count)）") {
+                ForEach(Array(tracks.enumerated()), id: \.element.id) { index, item in
+                    HStack(spacing: 10) {
+                        Text("\(index + 1)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 24, alignment: .trailing)
+                        LBTrackRow(item: item, subtitle: item.release)
+                    }
+                }
+                if tracks.isEmpty && !isLoading {
+                    Text(errorMessage ?? "歌单里暂无曲目")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .overlay { if isLoading && tracks.isEmpty { ProgressView() } }
+        .navigationTitle(playlist.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+    }
+
+    private func load() async {
+        guard !isLoading, tracks.isEmpty else { return }
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            let root = try await LBAPI.request(path: "/1/playlist/\(playlist.id)", token: context.token)
+            guard context.isCurrent else { return }
+            tracks = LBAPI.parsePlaylistTracks(root)
+        } catch {
+            if context.isCurrent {
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+}
+
 
 private struct LBGenreBadge: View {
     let index: Int

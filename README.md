@@ -2,7 +2,7 @@
 
 给 iPhone 版 [Coda](https://github.com/91vrvd/Coda) 用的 **ListenBrainz 播放上报动态库（dylib）**。把 `CodaListenBrainz.dylib` 注入自签 IPA 即可使用，不需要越狱，也不依赖 Coda 的 JS 插件系统；注入方式与 [meizijiu-18/CodaTweak](https://github.com/meizijiu-18/CodaTweak) 相同。
 
-v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI 设置页、可拖拽的旋转唱片悬浮球，以及按 ListenBrainz 统计页风格重做的「收听洞察」页面；v2.0.1 完成正确性、数据安全、性能与构建验证优化；v2.1.0 将悬浮球改为可切换黑胶唱片/磨砂玻璃材质的旋转唱片；v2.1.2 修复播放时唱片旋转、将尺寸调回 64pt、参考半透明光泽唱片重绘纹理，并为缺失封面补充 ListenBrainz 元数据/封面查询及专辑名+歌手文字占位；v2.1.3 做了一轮正确性与工程修复：账号数据隔离、上报与待重试队列可靠性、调试日志开关、统计分页与封面缓存，并加强构建/注入脚本的校验。
+v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI 设置页、可拖拽的旋转唱片悬浮球，以及按 ListenBrainz 统计页风格重做的「收听洞察」页面；v2.0.1 完成正确性、数据安全、性能与构建验证优化；v2.1.0 将悬浮球改为可切换黑胶唱片/磨砂玻璃材质的旋转唱片；v2.1.2 修复播放时唱片旋转、将尺寸调回 64pt、参考半透明光泽唱片重绘纹理，并为缺失封面补充 ListenBrainz 元数据/封面查询及专辑名+歌手文字占位；v2.1.3 做了一轮正确性与工程修复：账号数据隔离、上报与待重试队列可靠性、调试日志开关、统计分页与封面缓存，并加强构建/注入脚本的校验；v2.2.0 将收听数据拆为对应 ListenBrainz 网页 Dashboard 的 Listens / Stats / Taste / Playlists / Created for You 五页，Listens 支持 Love/Hate 标记，并优化悬浮黑胶唱片质感。
 
 ## 功能特性
 
@@ -36,9 +36,21 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 - 查看、复制、清空最近 300 条调试日志（同时写入 `NSLog`，前缀 `[CodaLB]`）。
 - 全部页面跟随系统浅色/深色外观。
 
+### 收听数据（Dashboard 五页）
+
+入口：设置页 →「收听数据」，拆为对应 ListenBrainz 网页 Dashboard 的五页：
+
+- **收听记录 Listens**：正在播放 + 最近收听列表（分页加载），每首可标记 **Love / Hate**（再次点击取消）；进入时回显已有标记，乐观更新、失败回滚。标记走官方 feedback API（`recording_mbid` 或 `recording_msid` 均可；两者都没有时先用 metadata lookup 解析 MBID，解析不到会明确提示）。需要 Token 才能标记。
+- **收听洞察 Stats**：原统计页（见下）。
+- **品味 Taste**：Loved / Hated 分段列表（只展示）。
+- **歌单 Playlists**：我的歌单列表与曲目详情（只展示；带 Token 时含私有歌单）。
+- **为你制作 Created for You**：ListenBrainz 生成的歌单（如 Weekly Exploration）列表与曲目详情（只展示）。
+
+未配置账号时各页显示空状态；切换/退出账号后旧账号数据不会串入新页面。
+
 ### 收听洞察（ListenBrainz 统计）
 
-入口：设置页 →「收听数据 → 收听洞察」。支持 **本周 / 本月 / 今年 / 上周 / 上月 / 去年 / 全部** 七个时间范围（对应 ListenBrainz 的 `this_week`、`this_month`、`this_year`、`last_week`、`last_month`、`last_year`、`all_time`），默认本月。本周/上周按 ListenBrainz 规则以周一为周起点；月度、周度图表使用半开区间，不再多画一天空桶。
+入口：设置页 →「收听数据 → 收听洞察 Stats」。支持 **本周 / 本月 / 今年 / 上周 / 上月 / 去年 / 全部** 七个时间范围（对应 ListenBrainz 的 `this_week`、`this_month`、`this_year`、`last_week`、`last_month`、`last_year`、`all_time`），默认本月。本周/上周按 ListenBrainz 规则以周一为周起点；月度、周度图表使用半开区间，不再多画一天空桶。
 
 页面卡片：
 
@@ -62,12 +74,9 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 ## 下载
 
-前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.1.3，arm64，最低 iOS 16.0）。
+前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.2.0，arm64，最低 iOS 16.0）。
 
-v2.1.3 校验信息：
-
-- SHA-256：`0774D9949F2BFCB9AE179C80C8609E089F035B7E01A344B0502751F4796AAAD8`
-- 大小：1,859,320 字节
+v2.2.0 校验信息以 Release 页面为准（发布时附 `CodaListenBrainz.dylib.sha256`）。
 
 ## 注入与自签
 
@@ -154,6 +163,7 @@ CodaListenBrainzTweak/
 
 | 版本 | 主要变化 |
 | --- | --- |
+| v2.2.0 | 收听数据拆为 Dashboard 五页（Listens / Stats / Taste / Playlists / Created for You）；Listens 支持 Love/Hate 标记（feedback API，mbid/msid 均可、无标识时 metadata lookup 解析）；Taste/歌单/为你制作只读展示；悬浮黑胶质感优化（更细密沟槽、固定光源斜向高光、边缘透光、投影加强，磨砂玻璃同步提升） |
 | v2.1.3 | 正确性与工程修复：账号隔离（统计缓存、待重试队列等按账号隔离，切换/退出账号不串数据）；上报正确性与待重试队列可靠性修复；调试日志开关真正控制日志记录；收听洞察统计分页与封面缓存修复，统计时间口径统一按设备时区；构建校验加强（`verify_dylib.py` 增加 CPU 类型、最低 iOS 版本、install name、链接库与符号定义校验，`inject_lb.py` 原子输出并校验架构/最低版本、保留符号链接与权限，workflow 固定 action SHA 并收紧权限） |
 | v2.1.2 | 修复播放时唱片不旋转（改用 `UIView.transform` 并补回被系统/窗口隐藏丢弃的动画）；悬浮球调回 64pt；参考半透明光泽唱片重绘黑胶/磨砂玻璃纹理与高光；收听洞察封面缺失时通过 ListenBrainz metadata lookup + Cover Art Archive 补全，仍无封面时在 Album Collage 显示专辑名与歌手 |
 | v2.1.1 | 修复通过下滑手势关闭 ListenBrainz 设置页后悬浮球不重新显示的问题：强引用设置页控制器、监听自适应弹窗下滑关闭回调并增强关闭状态检测 |
