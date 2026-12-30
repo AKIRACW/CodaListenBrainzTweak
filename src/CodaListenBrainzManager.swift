@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.1.0"
+let kLBVersion = "2.1.1"
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -636,13 +636,14 @@ private var gHasSeenPlayback = false
 
 // MARK: - Manager
 
-final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
+final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePresentationControllerDelegate {
     static let shared = CodaLBManager()
 
     @objc static func lbShared() -> CodaLBManager { shared }
 
     private var started = false
     private var settingsOpen = false
+    private var settingsOpenedAt: Double = 0
     private var flushingPending = false
     private var lastFlushAttempt: Double = 0
     private var flushFailures = 0
@@ -655,7 +656,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
     private var overlayWindow: LBOverlayWindow?
     private var floatingTrackKey = ""
     private var floatingCoverRequest = 0
-    private weak var settingsHost: UIViewController?
+    private var settingsHost: UIViewController?
     private var lastError: String?
     private var timer: Timer?
     private let session: URLSession
@@ -1158,12 +1159,19 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
             return
         }
         settingsOpen = true
+        settingsOpenedAt = lbNow()
         updateFloatingButtonVisibility()
         let host = UIHostingController(rootView: CodaLBRootView())
         host.title = "ListenBrainz"
         host.modalPresentationStyle = .formSheet
         settingsHost = host
+        host.presentationController?.delegate = self
         top.present(host, animated: true)
+        host.presentationController?.delegate = self
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        settingsDidClose()
     }
 
     func settingsDidClose() {
@@ -1182,9 +1190,14 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate {
     }
 
     private func checkSettingsDismissed() {
-        guard settingsOpen, let host = settingsHost else { return }
+        guard settingsOpen else { return }
+        if lbNow() - settingsOpenedAt < 1.5 { return }
+        guard let host = settingsHost else {
+            settingsDidClose()
+            return
+        }
         if host.isBeingPresented || host.isBeingDismissed { return }
-        if host.presentingViewController == nil {
+        if host.presentingViewController == nil || host.viewIfLoaded?.window == nil {
             settingsDidClose()
         }
     }
