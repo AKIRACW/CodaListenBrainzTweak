@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.1.1"
+let kLBVersion = "2.1.2"
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -122,6 +122,7 @@ private final class LBTrackState {
     var lastObservedAt: Double = 0
     var lastRate: Double = 0
     var lastProgressAt: Double = 0
+    var lastAdvanceAt: Double = 0
     var listenedSeconds: Double = 0
     var startedAt: Double = 0
     var listenedAt: Int = 0
@@ -150,76 +151,119 @@ private final class LBVinylSurfaceView: UIView {
         guard side > 0 else { return }
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         let radius = side / 2.0
-        let circle = UIBezierPath(ovalIn: CGRect(x: center.x - radius, y: center.y - radius,
-                                                 width: radius * 2.0, height: radius * 2.0))
+        let boundsRect = CGRect(x: center.x - radius, y: center.y - radius,
+                                width: radius * 2.0, height: radius * 2.0)
+        let circle = UIBezierPath(ovalIn: boundsRect)
+        let space = CGColorSpaceCreateDeviceRGB()
+
         ctx.saveGState()
         circle.addClip()
 
-        let space = CGColorSpaceCreateDeviceRGB()
+        // Glossy black vinyl base with a slightly lighter, glass-like outer rim.
         let baseColors = [
-            UIColor(white: 0.21, alpha: 1.0).cgColor,
-            UIColor(white: 0.085, alpha: 1.0).cgColor,
-            UIColor(white: 0.025, alpha: 1.0).cgColor
+            UIColor(white: 0.235, alpha: 1.0).cgColor,
+            UIColor(white: 0.105, alpha: 1.0).cgColor,
+            UIColor(white: 0.040, alpha: 1.0).cgColor,
+            UIColor(white: 0.105, alpha: 1.0).cgColor
         ] as CFArray
-        if let grad = CGGradient(colorsSpace: space, colors: baseColors, locations: [0.0, 0.48, 1.0]) {
-            ctx.drawRadialGradient(grad, startCenter: center, startRadius: radius * 0.16,
-                                   endCenter: center, endRadius: radius, options: [.drawsAfterEndLocation])
+        if let grad = CGGradient(colorsSpace: space, colors: baseColors,
+                                 locations: [0.0, 0.36, 0.80, 1.0]) {
+            ctx.drawRadialGradient(grad, startCenter: center, startRadius: radius * 0.28,
+                                   endCenter: center, endRadius: radius,
+                                   options: [.drawsAfterEndLocation])
         }
 
-        let grooveCount = 28
+        let edgeColors = [
+            UIColor(white: 1.0, alpha: 0.0).cgColor,
+            UIColor(white: 1.0, alpha: 0.11).cgColor,
+            UIColor(white: 1.0, alpha: 0.02).cgColor
+        ] as CFArray
+        if let edgeGrad = CGGradient(colorsSpace: space, colors: edgeColors,
+                                     locations: [0.0, 0.58, 1.0]) {
+            ctx.drawRadialGradient(edgeGrad, startCenter: center, startRadius: radius * 0.78,
+                                   endCenter: center, endRadius: radius, options: [])
+        }
+
+        // Fine, dense concentric grooves with subtle track-separator bands.
+        let grooveCount = 42
         for i in 0..<grooveCount {
             let t = CGFloat(i) / CGFloat(max(1, grooveCount - 1))
-            let r = radius * (0.53 + 0.445 * t)
+            let r = radius * (0.50 + 0.465 * t)
             let ring = UIBezierPath(ovalIn: CGRect(x: center.x - r, y: center.y - r,
                                                    width: r * 2.0, height: r * 2.0))
-            ring.lineWidth = 0.55
-            if i % 3 == 0 {
-                UIColor(white: 1.0, alpha: 0.21).setStroke()
-            } else if i % 3 == 1 {
-                UIColor(white: 1.0, alpha: 0.09).setStroke()
+            let isBand = i % 11 == 0
+            if isBand {
+                ring.lineWidth = 0.72
+                UIColor(white: 1.0, alpha: 0.19).setStroke()
+            } else if i % 3 == 2 {
+                ring.lineWidth = 0.40
+                UIColor(white: 0.0, alpha: 0.28).setStroke()
             } else {
-                UIColor(white: 0.0, alpha: 0.38).setStroke()
+                ring.lineWidth = 0.42
+                UIColor(white: 1.0, alpha: i % 2 == 0 ? 0.11 : 0.055).setStroke()
             }
             ring.stroke()
         }
 
-        drawSheen(ctx: ctx, center: center, radius: radius,
-                  startDegrees: -158, endDegrees: -108, alpha: 0.24)
-        drawSheen(ctx: ctx, center: center, radius: radius,
-                  startDegrees: 24, endDegrees: 68, alpha: 0.13)
+        // Soft diagonal gloss bands, like the translucent record reference.
+        drawGlossBand(ctx: ctx, center: center, radius: radius, angle: -CGFloat.pi / 4.0,
+                      peak: 0.34, alpha: 0.20, spread: 0.30)
+        drawGlossBand(ctx: ctx, center: center, radius: radius, angle: CGFloat.pi * 0.75,
+                      peak: 0.46, alpha: 0.07, spread: 0.26)
 
-        let innerHalo = UIBezierPath(ovalIn: CGRect(x: center.x - radius * 0.52, y: center.y - radius * 0.52,
-                                                    width: radius * 1.04, height: radius * 1.04))
+        let innerHalo = UIBezierPath(ovalIn: CGRect(x: center.x - radius * 0.50,
+                                                    y: center.y - radius * 0.50,
+                                                    width: radius, height: radius))
         innerHalo.lineWidth = 1.0
-        UIColor(white: 1.0, alpha: 0.10).setStroke()
+        UIColor(white: 1.0, alpha: 0.13).setStroke()
         innerHalo.stroke()
 
-        let rim = UIBezierPath(ovalIn: bounds.insetBy(dx: 0.65, dy: 0.65))
-        rim.lineWidth = 1.15
-        UIColor(white: 1.0, alpha: 0.22).setStroke()
+        // Crisp rim reflections keep the 64pt disc readable.
+        ctx.saveGState()
+        ctx.setLineCap(.round)
+        ctx.setStrokeColor(UIColor(white: 1.0, alpha: 0.34).cgColor)
+        ctx.setLineWidth(0.9)
+        ctx.addArc(center: center, radius: radius - 1.0,
+                   startAngle: -CGFloat.pi * 0.89, endAngle: -CGFloat.pi * 0.61, clockwise: false)
+        ctx.strokePath()
+        ctx.setStrokeColor(UIColor(white: 1.0, alpha: 0.14).cgColor)
+        ctx.setLineWidth(0.7)
+        ctx.addArc(center: center, radius: radius - 1.0,
+                   startAngle: CGFloat.pi * 0.12, endAngle: CGFloat.pi * 0.37, clockwise: false)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let rim = UIBezierPath(ovalIn: bounds.insetBy(dx: 0.55, dy: 0.55))
+        rim.lineWidth = 1.1
+        UIColor(white: 1.0, alpha: 0.24).setStroke()
         rim.stroke()
         ctx.restoreGState()
     }
 
-    private func drawSheen(ctx: CGContext, center: CGPoint, radius: CGFloat,
-                           startDegrees: CGFloat, endDegrees: CGFloat, alpha: CGFloat) {
-        let start = startDegrees * .pi / 180.0
-        let end = endDegrees * .pi / 180.0
-        let wedge = UIBezierPath()
-        wedge.move(to: center)
-        wedge.addArc(withCenter: center, radius: radius * 1.06,
-                     startAngle: start, endAngle: end, clockwise: true)
-        wedge.close()
+    private func drawGlossBand(ctx: CGContext, center: CGPoint, radius: CGFloat,
+                               angle: CGFloat, peak: CGFloat, alpha: CGFloat, spread: CGFloat) {
+        let circle = UIBezierPath(ovalIn: CGRect(x: center.x - radius, y: center.y - radius,
+                                                 width: radius * 2.0, height: radius * 2.0))
         ctx.saveGState()
-        wedge.addClip()
+        circle.addClip()
+        ctx.translateBy(x: center.x, y: center.y)
+        ctx.rotate(by: angle)
         let colors = [
+            UIColor(white: 1.0, alpha: 0.0).cgColor,
+            UIColor(white: 1.0, alpha: 0.0).cgColor,
             UIColor(white: 1.0, alpha: alpha).cgColor,
+            UIColor(white: 1.0, alpha: 0.0).cgColor,
             UIColor(white: 1.0, alpha: 0.0).cgColor
         ] as CFArray
-        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0]) {
-            ctx.drawLinearGradient(grad, start: center,
-                                   end: CGPoint(x: center.x + cos(end) * radius, y: center.y + sin(end) * radius),
-                                   options: [])
+        let lower = max(0.0, peak - spread)
+        let upper = min(1.0, peak + spread)
+        let mid1 = max(0.0, peak - spread * 0.45)
+        let mid2 = min(1.0, peak + spread * 0.45)
+        let locations: [CGFloat] = [0.0, lower, mid1, mid2, 1.0]
+        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                 colors: colors, locations: locations) {
+            ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: -radius),
+                                   end: CGPoint(x: 0, y: radius), options: [])
         }
         ctx.restoreGState()
     }
@@ -237,30 +281,76 @@ private final class LBFrostedDiscRingsView: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func draw(_ rect: CGRect) {
-        guard UIGraphicsGetCurrentContext() != nil else { return }
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
         let side = min(bounds.width, bounds.height)
         guard side > 0 else { return }
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         let radius = side / 2.0
-        let count = 18
+        let circle = UIBezierPath(ovalIn: CGRect(x: center.x - radius, y: center.y - radius,
+                                                 width: radius * 2.0, height: radius * 2.0))
+
+        ctx.saveGState()
+        circle.addClip()
+        let tint = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(white: 1.0, alpha: 0.10)
+                : UIColor(white: 1.0, alpha: 0.22)
+        }
+        let washColors = [
+            tint.withAlphaComponent(0.0).cgColor,
+            tint.withAlphaComponent(0.75).cgColor,
+            tint.withAlphaComponent(0.15).cgColor
+        ] as CFArray
+        if let wash = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                 colors: washColors, locations: [0.0, 0.62, 1.0]) {
+            ctx.drawRadialGradient(wash, startCenter: center, startRadius: radius * 0.40,
+                                   endCenter: center, endRadius: radius, options: [])
+        }
+
+        let count = 36
         for i in 0..<count {
             let t = CGFloat(i) / CGFloat(max(1, count - 1))
-            let r = radius * (0.54 + 0.43 * t)
+            let r = radius * (0.50 + 0.455 * t)
             let ring = UIBezierPath(ovalIn: CGRect(x: center.x - r, y: center.y - r,
                                                    width: r * 2.0, height: r * 2.0))
-            ring.lineWidth = 0.6
-            let white: CGFloat = i % 2 == 0 ? 0.13 : 0.05
-            UIColor(white: 1.0, alpha: white).setStroke()
+            if i % 9 == 0 {
+                ring.lineWidth = 0.72
+                UIColor(white: 1.0, alpha: 0.25).setStroke()
+            } else {
+                ring.lineWidth = 0.40
+                UIColor(white: 1.0, alpha: i % 2 == 0 ? 0.13 : 0.055).setStroke()
+            }
             ring.stroke()
         }
-        let rim = UIBezierPath(ovalIn: bounds.insetBy(dx: 0.65, dy: 0.65))
+
+        // Soft glassy diagonal highlight across the frosted surface.
+        ctx.saveGState()
+        ctx.translateBy(x: center.x, y: center.y)
+        ctx.rotate(by: -CGFloat.pi / 4.0)
+        let glossColors = [
+            UIColor(white: 1.0, alpha: 0.0).cgColor,
+            UIColor(white: 1.0, alpha: 0.0).cgColor,
+            UIColor(white: 1.0, alpha: 0.24).cgColor,
+            UIColor(white: 1.0, alpha: 0.0).cgColor,
+            UIColor(white: 1.0, alpha: 0.0).cgColor
+        ] as CFArray
+        if let gloss = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                  colors: glossColors, locations: [0.0, 0.14, 0.34, 0.62, 1.0]) {
+            ctx.drawLinearGradient(gloss, start: CGPoint(x: 0, y: -radius),
+                                   end: CGPoint(x: 0, y: radius), options: [])
+        }
+        ctx.restoreGState()
+        ctx.restoreGState()
+
+        let rim = UIBezierPath(ovalIn: bounds.insetBy(dx: 0.55, dy: 0.55))
         rim.lineWidth = 1.1
-        UIColor(white: 1.0, alpha: 0.34).setStroke()
+        UIColor(white: 1.0, alpha: 0.42).setStroke()
         rim.stroke()
-        let inner = UIBezierPath(ovalIn: CGRect(x: center.x - radius * 0.50, y: center.y - radius * 0.50,
-                                                width: radius, height: radius))
+        let inner = UIBezierPath(ovalIn: CGRect(x: center.x - radius * 0.495,
+                                                y: center.y - radius * 0.495,
+                                                width: radius * 0.99, height: radius * 0.99))
         inner.lineWidth = 1.0
-        UIColor(white: 1.0, alpha: 0.20).setStroke()
+        UIColor(white: 1.0, alpha: 0.24).setStroke()
         inner.stroke()
     }
 }
@@ -379,7 +469,7 @@ private final class LBGlassSheenView: UIView {
 }
 
 private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
-    static let diameter: CGFloat = 76.0
+    static let diameter: CGFloat = 64.0
     private static let spinDuration: CFTimeInterval = 5.0
     private static let spinAnimationKey = "lb.disc.spin"
 
@@ -486,18 +576,18 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         vinylSurface.frame = rotator.bounds
         frostedRings.frame = rotator.bounds
         sheenView.frame = rotator.bounds
-        let coverSide = side * 0.46
+        let coverSide = side * 0.44
         coverView.frame = CGRect(x: b.midX - coverSide / 2.0, y: b.midY - coverSide / 2.0,
                                  width: coverSide, height: coverSide)
         coverView.layer.cornerRadius = coverSide / 2.0
         coverImageView.frame = coverView.bounds
         placeholderView.frame = coverView.bounds
         placeholderView.layer.cornerRadius = coverSide / 2.0
-        let spindleSide: CGFloat = 3.4
+        let spindleSide: CGFloat = 3.0
         spindleView.frame = CGRect(x: b.midX - spindleSide / 2.0, y: b.midY - spindleSide / 2.0,
                                    width: spindleSide, height: spindleSide)
         spindleView.layer.cornerRadius = spindleSide / 2.0
-        let dotSide: CGFloat = 11.0
+        let dotSide: CGFloat = 10.0
         statusDot.frame = CGRect(x: b.width - dotSide - 3.0, y: b.height - dotSide - 3.0,
                                  width: dotSide, height: dotSide)
         statusDot.layer.cornerRadius = dotSide / 2.0
@@ -532,26 +622,41 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     }
 
     func setPlaying(_ playing: Bool) {
-        guard playing != spinning else { return }
-        spinning = playing
         if playing {
-            startSpin()
+            if !spinning {
+                spinning = true
+                startSpin()
+            } else if rotator.layer.animation(forKey: Self.spinAnimationKey) == nil {
+                // Restore the animation if the system dropped it while the app
+                // was backgrounded or the overlay window was re-attached.
+                startSpin()
+            }
         } else {
-            stopSpin()
+            if spinning {
+                spinning = false
+                stopSpin()
+            } else if rotator.layer.animation(forKey: Self.spinAnimationKey) != nil {
+                stopSpin()
+            }
         }
     }
 
     private func currentRotationAngle() -> CGFloat {
-        let t = rotator.layer.presentation()?.transform ?? rotator.layer.transform
-        return atan2(CGFloat(t.m21), CGFloat(t.m11))
+        if let presented = rotator.layer.presentation() {
+            let t = presented.transform
+            return atan2(CGFloat(t.m21), CGFloat(t.m11))
+        }
+        return atan2(rotator.transform.b, rotator.transform.a)
     }
 
     private func startSpin() {
         let from = currentRotationAngle()
         rotator.layer.removeAnimation(forKey: Self.spinAnimationKey)
+        // Use UIView.transform rather than layer.transform so UIKit layout passes
+        // cannot overwrite the model rotation and cancel the spin.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        rotator.layer.transform = CATransform3DMakeRotation(from, 0, 0, 1)
+        rotator.transform = CGAffineTransform(rotationAngle: from)
         CATransaction.commit()
         let anim = CABasicAnimation(keyPath: "transform.rotation.z")
         anim.fromValue = from
@@ -568,7 +673,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         rotator.layer.removeAnimation(forKey: Self.spinAnimationKey)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        rotator.layer.transform = CATransform3DMakeRotation(angle, 0, 0, 1)
+        rotator.transform = CGAffineTransform(rotationAngle: angle)
         CATransaction.commit()
     }
 
@@ -936,7 +1041,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         guard let btn = overlayWindow?.button else { return }
         btn.setMaterial(floatingMaterial)
         let cur = currentTrack
-        let playing = (cur?.confirmed ?? false) && ((cur?.lastRate ?? 0.0) > 0.05)
+        let ratePlaying = (cur?.lastRate ?? 0.0) > 0.05
+        let stillAdvancing = cur.map { lbNow() - $0.lastAdvanceAt < 4.0 } ?? false
+        let playing = (cur?.confirmed ?? false) && (ratePlaying || stillAdvancing)
         btn.setPlaying(playing)
         guard let track = cur else {
             if !floatingTrackKey.isEmpty {
@@ -1330,6 +1437,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             fresh.lastElapsed = elapsed
             fresh.lastObservedAt = now
             fresh.lastProgressAt = now
+            fresh.lastAdvanceAt = now
             fresh.lastRate = rate
             fresh.startedAt = now
             currentTrack = fresh
@@ -1360,6 +1468,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                 gHasSeenPlayback = true
                 current.startedAt = now - max(0.0, elapsed)
                 current.lastProgressAt = now
+                current.lastAdvanceAt = now
                 current.lastObservedAt = now
                 current.lastElapsed = elapsed
                 current.lastRate = rate
@@ -1378,6 +1487,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             return
         }
 
+        if elapsed > current.lastElapsed + 0.03 {
+            current.lastAdvanceAt = now
+        }
         current.lastObservedAt = now
         current.lastElapsed = elapsed
         current.lastRate = rate

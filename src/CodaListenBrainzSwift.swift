@@ -106,7 +106,8 @@ private func lbListenTime(_ ts: Int) -> String {
     lbShortDateTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
 }
 
-/// Loads Coda's local cover first, then falls back to the iTunes artwork search.
+/// Loads Coda's local cover first, then ListenBrainz metadata/Cover Art Archive,
+/// and finally falls back to the iTunes artwork search.
 func lbLoadFloatingCover(track: String, artist: String, album: String,
                          completion: @escaping (UIImage?) -> Void) {
     let cleanTrack = track.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -114,13 +115,16 @@ func lbLoadFloatingCover(track: String, artist: String, album: String,
     let cleanAlbum = album.trimmingCharacters(in: .whitespacesAndNewlines)
     let query = cleanAlbum.isEmpty ? "\(cleanArtist) \(cleanTrack)" : "\(cleanArtist) \(cleanAlbum)"
     let kind: LBArtworkKind = cleanAlbum.isEmpty ? .track : .album
+    let token = LBManager.token
     _ = Task.detached(priority: .utility) {
         var image: UIImage?
         if let path = CodaLocalArtwork.shared.localCover(track: cleanTrack, artist: cleanArtist, album: cleanAlbum) {
             image = UIImage(contentsOfFile: path)
         }
         if image == nil, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            image = await LBArtworkLoader.shared.load(source: nil, fallbackQuery: query, kind: kind)
+            image = await LBArtworkLoader.shared.load(source: nil, fallbackQuery: query, kind: kind,
+                                                      artist: cleanArtist, release: cleanAlbum, track: cleanTrack,
+                                                      token: token)
         }
         DispatchQueue.main.async {
             completion(image)
@@ -704,6 +708,7 @@ private struct LBAlbum: Codable, Identifiable, Hashable, Sendable {
     let artist: String
     let count: Int
     var coverURL: String?
+    var sampleTrack: String? = nil
     var id: String { "\(release)|\(artist)" }
 }
 
@@ -1222,33 +1227,123 @@ private actor LBArtworkLoader {
         negativeCache[key] = Date()
     }
 
-    private func readImage(source: String?, fallbackQuery: String?, kind: LBArtworkKind) async -> UIImage? {
+    private func diskURL(for key: String) -> URL {
+        directory.appendingPathComponent(hashKey(key) + ".img")
+    }
+
+    private func cachedImage(for key: String) -> UIImage? {
+        if let img = memory[key] { return img }
+        let disk = diskURL(for: key)
+        if let data = try? Data(contentsOf: disk), let img = UIImage(data: data) {
+            memory[key] = img
+            return img
+        }
+        return nil
+    }
+
+    private func storeImage(_ image: UIImage, for key: String) {
+        memory[key] = image
+        if let data = image.jpegData(compressionQuality: 0.9) {
+            try? data.write(to: diskURL(for: key), options: .atomic)
+        }
+    }
+
+    private func fetchRemoteImage(_ url: URL) async -> UIImage? {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15.0
+        req.setValue("CodaListenBrainzTweak/\(kLBVersion)", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let img = UIImage(data: data) else { return nil }
+        return img
+    }
+
+    /// Resolve MBIDs through ListenBrainz metadata lookup, then fetch the
+    /// Cover Art Archive image for the matched release.
+    private func listenBrainzCover(artist: String, release: String, recording: String,
+                                   token: String) async -> UIImage? {
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRelease = release.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRecording = recording.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanArtist.isEmpty, !cleanRecording.isEmpty, !cleanToken.isEmpty else { return nil }
+        let key = "lb:\(cleanArtist.lowercased())|\(cleanRelease.lowercased())|\(cleanRecording.lowercased())"
+        if isNegative(key) { return nil }
+        if let img = cachedImage(for: key) { return img }
+
+        var comps = URLComponents(string: "https://api.listenbrainz.org/1/metadata/lookup/")
+        var items = [
+            URLQueryItem(name: "artist_name", value: cleanArtist),
+            URLQueryItem(name: "recording_name", value: cleanRecording)
+        ]
+        if !cleanRelease.isEmpty {
+            items.append(URLQueryItem(name: "release_name", value: cleanRelease))
+        }
+        comps?.queryItems = items
+        guard let lookupURL = comps?.url else { return nil }
+        var req = URLRequest(url: lookupURL)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 12.0
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("CodaListenBrainzTweak/\(kLBVersion)", forHTTPHeaderField: "User-Agent")
+        req.setValue("Token \(cleanToken)", forHTTPHeaderField: "Authorization")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            markNegative(key)
+            return nil
+        }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            // Do not cache auth failures; the token may be updated shortly.
+            return nil
+        }
+        guard (200..<300).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let mbid = (obj["release_mbid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !mbid.isEmpty else {
+            markNegative(key)
+            return nil
+        }
+        let coverStrings = [
+            "https://coverartarchive.org/release/\(mbid)/front-500",
+            "https://coverartarchive.org/release/\(mbid)/front-250"
+        ]
+        for coverString in coverStrings {
+            guard let coverURL = URL(string: coverString),
+                  let img = await fetchRemoteImage(coverURL) else { continue }
+            storeImage(img, for: key)
+            return img
+        }
+        markNegative(key)
+        return nil
+    }
+
+    private func readImage(source: String?, fallbackQuery: String?, kind: LBArtworkKind,
+                           artist: String, release: String, track: String, token: String) async -> UIImage? {
         if let source = source, !source.isEmpty {
             let srcKey = "src:" + source
-            if isNegative(srcKey) { return nil }
-            if let img = memory[srcKey] { return img }
-            let disk = directory.appendingPathComponent(hashKey(source) + ".img")
-            if let data = try? Data(contentsOf: disk), let img = UIImage(data: data) {
-                memory[srcKey] = img
-                return img
-            }
-            if source.hasPrefix("/") || source.hasPrefix("file://") {
-                let path = source.hasPrefix("file://") ? (URL(string: source)?.path ?? source) : source
-                if let img = UIImage(contentsOfFile: path) {
-                    memory[srcKey] = img
-                    return img
+            if !isNegative(srcKey) {
+                if let img = cachedImage(for: srcKey) { return img }
+                if source.hasPrefix("/") || source.hasPrefix("file://") {
+                    let path = source.hasPrefix("file://") ? (URL(string: source)?.path ?? source) : source
+                    if let img = UIImage(contentsOfFile: path) {
+                        memory[srcKey] = img
+                        return img
+                    }
+                } else if let url = URL(string: source), let scheme = url.scheme?.lowercased(),
+                          scheme == "http" || scheme == "https" {
+                    if let img = await fetchRemoteImage(url) {
+                        storeImage(img, for: srcKey)
+                        return img
+                    }
+                    markNegative(srcKey)
                 }
-            } else if let url = URL(string: source), let scheme = url.scheme?.lowercased(),
-                      scheme == "http" || scheme == "https" {
-                if let (data, resp) = try? await session.data(from: url),
-                   let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                   let img = UIImage(data: data) {
-                    try? data.write(to: disk, options: .atomic)
-                    memory[srcKey] = img
-                    return img
-                }
-                markNegative(srcKey)
             }
+        }
+
+        if let img = await listenBrainzCover(artist: artist, release: release,
+                                             recording: track, token: token) {
+            return img
         }
 
         guard let query = fallbackQuery, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -1256,29 +1351,28 @@ private actor LBArtworkLoader {
         }
         let qkey = "q:\(kind.rawValue):\(query)"
         if isNegative(qkey) { return nil }
-        if let img = memory[qkey] { return img }
-        let qdisk = directory.appendingPathComponent(hashKey(qkey) + ".img")
-        if let data = try? Data(contentsOf: qdisk), let img = UIImage(data: data) {
-            memory[qkey] = img
-            return img
-        }
+        if let img = cachedImage(for: qkey) { return img }
         if let img = await searchArtwork(query: query, kind: kind) {
-            memory[qkey] = img
-            if let data = img.jpegData(compressionQuality: 0.9) {
-                try? data.write(to: qdisk, options: .atomic)
-            }
+            storeImage(img, for: qkey)
             return img
         }
         markNegative(qkey)
         return nil
     }
 
-    func load(source: String?, fallbackQuery: String?, kind: LBArtworkKind) async -> UIImage? {
+    func load(source: String?, fallbackQuery: String?, kind: LBArtworkKind,
+              artist: String = "", release: String = "", track: String = "",
+              token: String = "") async -> UIImage? {
         let trimmedSource = (source ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedQuery = (fallbackQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRelease = release.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTrack = track.trimmingCharacters(in: .whitespacesAndNewlines)
         let mergeKey: String
         if !trimmedSource.isEmpty {
             mergeKey = "src:" + trimmedSource
+        } else if !cleanArtist.isEmpty && !cleanTrack.isEmpty {
+            mergeKey = "lb:\(cleanArtist.lowercased())|\(cleanRelease.lowercased())|\(cleanTrack.lowercased())"
         } else if !trimmedQuery.isEmpty {
             mergeKey = "q:\(kind.rawValue):\(trimmedQuery)"
         } else {
@@ -1290,7 +1384,9 @@ private actor LBArtworkLoader {
         let task = Task<UIImage?, Never> { [self] in
             await self.readImage(source: trimmedSource.isEmpty ? nil : trimmedSource,
                                  fallbackQuery: trimmedQuery.isEmpty ? nil : trimmedQuery,
-                                 kind: kind)
+                                 kind: kind,
+                                 artist: cleanArtist, release: cleanRelease, track: cleanTrack,
+                                 token: token)
         }
         inFlight[mergeKey] = task
         let result = await task.value
@@ -1612,6 +1708,7 @@ private final class CodaLBStatsStore: ObservableObject {
         var albumCounts: [String: Int] = [:]
         var albumArtist: [String: String] = [:]
         var albumMBID: [String: String] = [:]
+        var albumSampleTrack: [String: String] = [:]
         var trackCounts: [String: Int] = [:]
         var trackArtist: [String: String] = [:]
         var trackRelease: [String: String] = [:]
@@ -1629,6 +1726,9 @@ private final class CodaLBStatsStore: ObservableObject {
                 albumCounts[aKey, default: 0] += 1
                 albumArtist[aKey] = l.artist
                 if albumMBID[aKey] == nil, let m = l.releaseMBID, !m.isEmpty { albumMBID[aKey] = m }
+                if (albumSampleTrack[aKey]?.isEmpty ?? true) && !l.track.isEmpty {
+                    albumSampleTrack[aKey] = l.track
+                }
             }
             if !l.track.isEmpty {
                 let tKey = "\(l.track)|\(l.artist)"
@@ -1669,7 +1769,8 @@ private final class CodaLBStatsStore: ObservableObject {
                 if cover == nil, let m = albumMBID[key] {
                     cover = "https://coverartarchive.org/release/\(m)/front-250"
                 }
-                return LBAlbum(release: release, artist: artist, count: count, coverURL: cover)
+                return LBAlbum(release: release, artist: artist, count: count, coverURL: cover,
+                               sampleTrack: albumSampleTrack[key])
             }
 
         let topTracks: [LBTrack] = trackCounts.sorted { $0.value > $1.value || ($0.value == $1.value && $0.key < $1.key) }
@@ -1892,7 +1993,13 @@ private struct LBArtworkView: View {
     let query: String?
     let kind: LBArtworkKind
     var corner: CGFloat = 8
+    var artist: String = ""
+    var release: String = ""
+    var track: String = ""
+    var fallbackTitle: String? = nil
+    var fallbackSubtitle: String? = nil
     @State private var image: UIImage?
+    @State private var didFinishLoading = false
 
     var body: some View {
         ZStack {
@@ -1901,6 +2008,30 @@ private struct LBArtworkView: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
+            } else if didFinishLoading, let title = fallbackTitle,
+                      !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                VStack(spacing: 3) {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(LBV2Theme.secondary.opacity(0.65))
+                    Text(title)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(LBV2Theme.primary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.78)
+                    if let sub = fallbackSubtitle,
+                       !sub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(sub)
+                            .font(.system(size: 8.5))
+                            .foregroundColor(LBV2Theme.secondary)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
             } else {
                 Image(systemName: kind == .artist ? "music.mic" : "music.note")
                     .font(.system(size: 18, weight: .semibold))
@@ -1908,8 +2039,15 @@ private struct LBArtworkView: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-        .task(id: "\(source ?? "")|\(query ?? "")|\(corner)") {
-            image = await LBArtworkLoader.shared.load(source: source, fallbackQuery: query, kind: kind)
+        .task(id: "\(source ?? "")|\(artist)|\(release)|\(track)|\(query ?? "")|\(corner)") {
+            image = nil
+            didFinishLoading = false
+            let token = await MainActor.run { LBManager.token }
+            let loaded = await LBArtworkLoader.shared.load(source: source, fallbackQuery: query, kind: kind,
+                                                           artist: artist, release: release, track: track,
+                                                           token: token)
+            image = loaded
+            didFinishLoading = true
         }
     }
 }
@@ -2226,6 +2364,15 @@ private struct LBListeningActivityCard: View {
 
 // MARK: - Album collage
 
+private extension LBStatsCache {
+    func sampleTrack(for album: LBAlbum) -> String {
+        if let t = album.sampleTrack, !t.isEmpty { return t }
+        return recentListens.first {
+            $0.release == album.release && $0.artist == album.artist
+        }?.track ?? ""
+    }
+}
+
 private struct LBAlbumCollageCard: View {
     let cache: LBStatsCache
 
@@ -2244,7 +2391,12 @@ private struct LBAlbumCollageCard: View {
                                     source: album.coverURL,
                                     query: album.artist.isEmpty ? album.release : "\(album.artist) \(album.release)",
                                     kind: .album,
-                                    corner: 8
+                                    corner: 8,
+                                    artist: album.artist,
+                                    release: album.release,
+                                    track: cache.sampleTrack(for: album),
+                                    fallbackTitle: album.release,
+                                    fallbackSubtitle: album.artist
                                 )
                             )
                     }
@@ -2325,7 +2477,10 @@ private struct LBTopAlbumsCard: View {
                             source: album.coverURL,
                             query: album.artist.isEmpty ? album.release : "\(album.artist) \(album.release)",
                             kind: .album,
-                            corner: 8
+                            corner: 8,
+                            artist: album.artist,
+                            release: album.release,
+                            track: cache.sampleTrack(for: album)
                         )
                         .frame(width: 42, height: 42)
                         VStack(alignment: .leading, spacing: 2) {
@@ -2370,7 +2525,10 @@ private struct LBTopTracksCard: View {
                             source: track.coverURL,
                             query: track.artist.isEmpty ? track.track : "\(track.artist) \(track.track)",
                             kind: .track,
-                            corner: 8
+                            corner: 8,
+                            artist: track.artist,
+                            release: track.release,
+                            track: track.track
                         )
                         .frame(width: 42, height: 42)
                         VStack(alignment: .leading, spacing: 2) {
@@ -2777,7 +2935,10 @@ private struct LBRecentListensCard: View {
                                 source: l.coverURL,
                                 query: l.release.isEmpty ? "\(l.artist) \(l.track)" : "\(l.artist) \(l.release)",
                                 kind: .track,
-                                corner: 7
+                                corner: 7,
+                                artist: l.artist,
+                                release: l.release,
+                                track: l.track
                             )
                             .frame(width: 38, height: 38)
                             VStack(alignment: .leading, spacing: 2) {
