@@ -2,7 +2,7 @@
 
 给 iPhone 版 [Coda](https://github.com/91vrvd/Coda) 用的 **ListenBrainz 播放上报动态库（dylib）**。把 `CodaListenBrainz.dylib` 注入自签 IPA 即可使用，不需要越狱，也不依赖 Coda 的 JS 插件系统；注入方式与 [meizijiu-18/CodaTweak](https://github.com/meizijiu-18/CodaTweak) 相同。
 
-v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI 设置页、可拖拽的液体玻璃悬浮球，以及按 ListenBrainz 统计页风格重做的「收听洞察」页面；v2.0.1 完成正确性、数据安全、性能与构建验证优化。
+v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI 设置页、可拖拽的旋转唱片悬浮球，以及按 ListenBrainz 统计页风格重做的「收听洞察」页面；v2.0.1 完成正确性、数据安全、性能与构建验证优化；v2.1.0 将悬浮球改为可切换黑胶唱片/磨砂玻璃材质的旋转唱片，中间显示当前专辑封面。
 
 ## 功能特性
 
@@ -19,7 +19,9 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 ### 入口与悬浮球
 
-- **液体玻璃悬浮球**：64pt 圆形按钮，内部为 ListenBrainz 官方紫/橙双色图标。优先使用系统 `UIGlassEffect`（iOS 26+），低版本用 `UIBlurEffect` + 高光/折光边框模拟；支持自由拖动、松手吸边和位置记忆，可在设置页关闭。
+- **旋转唱片悬浮球**：76pt 圆形唱片，中间圆孔区域显示当前播放曲目的专辑封面（优先读取 Coda 本机缓存，缺图时从 iTunes 搜索补全），无封面时显示默认音符唱片标签。
+- **外圈材质可切换**（设置页 → 悬浮球 → 外圈材质）：**黑胶唱片**（深色黑胶盘面、同心沟槽与高光反光）或 **磨砂玻璃**（`UIBlurEffect` 毛玻璃外圈、细环纹与玻璃高光）；音乐播放时唱片持续旋转，暂停或停止时停在当前角度。
+- 支持自由拖动、松手吸边和位置记忆，可在设置页关闭。
 - 悬浮球右下角状态点：灰 = 未配置 Token，粉 = 已配置，红 = 最近一次请求失败。
 - **三指长按**：在 Coda 前台任意位置三指长按约 0.8 秒打开 ListenBrainz 设置页。悬浮球关闭时也能用这个方式进入。
 - 不再向 Coda 设置页导航栏或音乐库「更多」菜单注入入口，避免与 Coda 原生按钮冲突（v1.6.0 的菜单 hook 实测无效，已在 v2.0.0 移除）。
@@ -28,6 +30,7 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 - 粘贴 ListenBrainz User Token 并在线校验保存，显示当前登录用户名；Token 优先保存在系统 Keychain，失败时回退 UserDefaults，可一键「清除 Token / 退出账号」。
 - 开关自动上报、`playing_now`、调试日志、显示悬浮球。
+- 悬浮球外圈材质在「黑胶唱片 / 磨砂玻璃」之间切换。
 - 滑杆调整上报门槛百分比，拖动中只更新预览，松手才提交并记录日志。
 - 查看当前播放、已听秒数、门槛与最近错误；状态区独立刷新，不再每秒重绘整个设置页。
 - 查看、复制、清空最近 300 条调试日志（同时写入 `NSLog`，前缀 `[CodaLB]`）。
@@ -58,12 +61,12 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 ## 下载
 
-前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.0.1，arm64，最低 iOS 16.0）。
+前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.1.0，arm64，最低 iOS 16.0）。
 
-v2.0.1 校验信息：
+v2.1.0 校验信息：
 
-- SHA-256：`CBDA5CC77482928F3BE595597952FBD026B8E720CE685712A8F3E944DC7ABB01`
-- 大小：1,662,408 字节
+- SHA-256：`05040C2C3C4C219C9170329FC1BDF547B0C4A84A7771AB222CA881B796495F07`
+- 大小：1,698,112 字节
 
 ## 注入与自签
 
@@ -104,7 +107,7 @@ python3 inject/inject_lb.py 官方Coda.ipa 输出.ipa CodaListenBrainz.dylib \
 
 GitHub Actions（`.github/workflows/build.yml`）在 `macos-15-intel` 运行器上交叉编译 arm64 / 最低 iOS 16.0 的 `CodaListenBrainz.dylib`：
 
-- `src/CodaListenBrainzManager.swift`：运行时管理器、NowPlaying hook、后台播放统计、ListenBrainz API 与重试队列、液体玻璃悬浮球、三指长按；
+- `src/CodaListenBrainzManager.swift`：运行时管理器、NowPlaying hook、后台播放统计、ListenBrainz API 与重试队列、旋转黑胶/磨砂玻璃唱片悬浮球、三指长按；
 - `src/CodaListenBrainzSwift.swift`：SwiftUI 设置页、日志页与收听洞察统计页；
 - `src/CodaLBInit.s`：纯 Swift 无法直接声明 Mach-O 构造器，由这段汇编把 `_CodaLBInit` 指针写入 `__DATA,__mod_init_func`，新链接器会归并到 `__TEXT,__init_offsets`，dylib 加载时自动启动；
 - `scripts/verify_dylib.py`：构建后解析 Mach-O，自动校验 `__TEXT,__init_offsets`（或 `__DATA,__mod_init_func`）确实指向 `_CodaLBInit`，并生成 SHA-256；
@@ -141,7 +144,7 @@ CodaListenBrainzTweak/
 ## 兼容性与注意事项
 
 - 仅对可执行文件名为 `CodaIOS` 的 Coda 生效（与 CodaTweak 相同的判断；改包名不影响）。
-- 需要 iOS 16 及以上；液体玻璃按钮在 iOS 26 及以上使用系统 `UIGlassEffect`，iOS 16–25 使用自定义模糊与高光模拟。
+- 需要 iOS 16 及以上；磨砂玻璃材质使用 `UIBlurEffect(.systemUltraThinMaterial)` 与自定义高光/环纹模拟。
 - Token 优先保存在系统 Keychain，失败时回退 Coda 的 `NSUserDefaults`，仅本机使用；设置页可一键清除 Token 与旧账号待重试队列。
 - 自签 IPA 更新 Coda 后需要重新注入；dylib 只链接公开系统框架、不依赖 Coda 内部 Swift 符号，对 Coda 版本变化相对稳定；收听洞察读取 Coda 本机封面缓存失败时会自动回退到在线封面源。
 - 悬浮球位置会被记住，可拖到屏幕边缘自动吸附。
@@ -150,6 +153,7 @@ CodaListenBrainzTweak/
 
 | 版本 | 主要变化 |
 | --- | --- |
+| v2.1.0 | 悬浮球改为可旋转唱片：黑胶/磨砂玻璃两种外圈材质、中间显示当前专辑封面、播放时旋转暂停时停止；尺寸加大到 76pt，保留拖拽吸边与状态点；设置页新增外圈材质切换 |
 | v2.0.1 | 正确性/数据安全：自然周（周一起始）、图表区间修正、全量分页至 10 万条并提示截断、4xx 永久失败不阻塞重试队列、重试指数退避、Keychain 存 Token、清除 Token/退出账号、401/403 匿名回退、切换账号清队列；性能/体验：后台线程解析与聚合、封面请求合并与缓存清理、本地封面前台刷新、最近收听封面、设置页状态区独立刷新与滑杆松手提交；工程：Mach-O 构造入口自动校验、SHA-256 产物、workflow 路径忽略与废弃 API 清理 |
 | v2.0.0 | 纯 Swift 重写（移除 Objective-C 与菜单注入）；按 ListenBrainz 统计页重做收听洞察，支持 7 个时间范围、本地缓存优先、歌手/专辑图片；兼容 v1.6.0 旧缓存；悬浮球加大到 64pt 并支持拖拽吸边 |
 | v1.6.0 | 尝试运行时 hook 音乐库「更多」菜单（实测菜单项未出现，v2.0.0 已移除） |
