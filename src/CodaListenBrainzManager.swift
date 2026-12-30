@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.2.1"
+let kLBVersion = "2.2.2"
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -576,6 +576,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     private let vinylGloss = LBVinylGlossView()
     private let coverView = UIView()
     private let coverImageView = UIImageView()
+    private let previousCoverImageView = UIImageView()
     private let placeholderView = LBDiscPlaceholderView()
     private let spindleView = UIView()
     private let statusDot = UIView()
@@ -624,7 +625,11 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         coverImageView.contentMode = .scaleAspectFill
         coverImageView.clipsToBounds = true
         coverImageView.isHidden = true
+        previousCoverImageView.contentMode = .scaleAspectFill
+        previousCoverImageView.clipsToBounds = true
+        previousCoverImageView.isHidden = true
         coverView.addSubview(placeholderView)
+        coverView.addSubview(previousCoverImageView)
         coverView.addSubview(coverImageView)
 
         spindleView.backgroundColor = UIColor(white: 0.06, alpha: 0.92)
@@ -680,6 +685,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
                                  width: coverSide, height: coverSide)
         coverView.layer.cornerRadius = coverSide / 2.0
         coverImageView.frame = coverView.bounds
+        previousCoverImageView.frame = coverView.bounds
         placeholderView.frame = coverView.bounds
         placeholderView.layer.cornerRadius = coverSide / 2.0
         let spindleSide: CGFloat = 4.0
@@ -715,10 +721,51 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         setNeedsLayout()
     }
 
-    func setCoverImage(_ image: UIImage?) {
+    var hasCoverImage: Bool { coverImageView.image != nil }
+
+    /// Cross-fade to the new cover (previous cover fades out underneath,
+    /// new cover or the placeholder fades in) so track changes do not
+    /// flash the default disc label. Reduce Motion switches directly.
+    func setCoverImage(_ image: UIImage?, animated: Bool = true) {
+        let old = coverImageView.image
+        if old === image {
+            coverImageView.isHidden = (image == nil)
+            placeholderView.isHidden = (image != nil)
+            return
+        }
+        coverImageView.layer.removeAllAnimations()
+        previousCoverImageView.layer.removeAllAnimations()
+        guard animated, !UIAccessibility.isReduceMotionEnabled, window != nil else {
+            previousCoverImageView.image = nil
+            previousCoverImageView.isHidden = true
+            previousCoverImageView.alpha = 1.0
+            coverImageView.image = image
+            coverImageView.alpha = 1.0
+            coverImageView.isHidden = (image == nil)
+            placeholderView.isHidden = (image != nil)
+            return
+        }
+        previousCoverImageView.image = old
+        previousCoverImageView.isHidden = (old == nil)
+        previousCoverImageView.alpha = 1.0
         coverImageView.image = image
         coverImageView.isHidden = (image == nil)
-        placeholderView.isHidden = (image != nil)
+        coverImageView.alpha = 0.0
+        // Placeholder stays visible underneath during the fade; it is the
+        // destination when image is nil and gets covered otherwise.
+        placeholderView.isHidden = false
+        UIView.animate(withDuration: 0.25, delay: 0,
+                       options: [.curveEaseInOut, .beginFromCurrentState]) {
+            self.coverImageView.alpha = 1.0
+            self.previousCoverImageView.alpha = 0.0
+        } completion: { finished in
+            guard finished else { return }
+            self.previousCoverImageView.image = nil
+            self.previousCoverImageView.isHidden = true
+            self.previousCoverImageView.alpha = 1.0
+            self.coverImageView.alpha = 1.0
+            self.placeholderView.isHidden = (self.coverImageView.image != nil)
+        }
     }
 
     func setPlaying(_ playing: Bool) {
@@ -910,6 +957,11 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
     private var floatingCoverInFlight = false
     private var floatingCoverAttempts = 0
     private var floatingCoverNextRetryAt: Double = 0
+    /// When the previous track's cover started being shown as a stand-in
+    /// after a track change (0 = not showing a stale cover). If the new
+    /// cover has not arrived within a few seconds, fade to the default
+    /// disc label instead of misleadingly keeping the old cover.
+    private var floatingCoverStaleSince: Double = 0
     private var settingsHost: UIViewController?
     private var lastError: String?
     private var timer: Timer?
@@ -1252,6 +1304,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                 floatingCoverLoaded = false
                 floatingCoverInFlight = false
                 floatingCoverAttempts = 0
+                floatingCoverStaleSince = 0
                 btn.setCoverImage(nil)
             }
             return
@@ -1263,7 +1316,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             floatingCoverInFlight = false
             floatingCoverAttempts = 0
             floatingCoverNextRetryAt = 0
-            btn.setCoverImage(nil)
+            // Keep the previous cover as a stand-in and cross-fade when
+            // the new one arrives; stale timeout below bounds the wait.
+            floatingCoverStaleSince = btn.hasCoverImage ? lbNow() : 0
         }
         if floatingCoverLoaded { return }
         // NowPlaying artwork may arrive seconds after the track change;
@@ -1272,9 +1327,15 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             floatingCoverRequest += 1
             floatingCoverInFlight = false
             floatingCoverLoaded = true
+            floatingCoverStaleSince = 0
             btn.setCoverImage(artwork)
             appendLog("悬浮球封面已更新（来源：NowPlaying）: \(track.title) - \(track.artist)")
             return
+        }
+        if floatingCoverStaleSince > 0, lbNow() - floatingCoverStaleSince >= 8.0 {
+            floatingCoverStaleSince = 0
+            btn.setCoverImage(nil)
+            appendLog("悬浮球封面长时间未到，已切回默认唱片标: \(track.title) - \(track.artist)")
         }
         if floatingCoverInFlight { return }
         let now = lbNow()
@@ -1298,6 +1359,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             self.floatingCoverInFlight = false
             if let image = image {
                 self.floatingCoverLoaded = true
+                self.floatingCoverStaleSince = 0
                 self.overlayWindow?.button?.setCoverImage(image)
                 self.appendLog("悬浮球封面已更新（来源：\(source)，第 \(attempt) 次尝试）: \(track.title) - \(track.artist)")
             } else if attempt < 6 {
@@ -1305,6 +1367,10 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                 self.floatingCoverNextRetryAt = lbNow() + delay
                 self.appendLog("悬浮球封面未命中（第 \(attempt) 次，\(Int(delay))s 后重试）: \(track.title) - \(track.artist)")
             } else {
+                // Retries exhausted: do not keep showing the previous
+                // track's cover.
+                self.floatingCoverStaleSince = 0
+                self.overlayWindow?.button?.setCoverImage(nil)
                 self.appendLog("悬浮球封面多次未命中，暂停重试（切歌/回前台/关设置页时再查）: \(track.title) - \(track.artist)", isError: true)
             }
         }
@@ -1331,6 +1397,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         if started { return }
         started = true
         appendLog("CodaListenBrainz 已加载 v\(kLBVersion)")
+        // Prewarm Coda's local cover index off the main thread so the
+        // first track change can hit it instead of waiting on a scan.
+        lbPrewarmCodaArtworkIndex()
         ensureOverlay()
         updateFloatingButtonAppearance()
         scheduleTimer(interval: UIApplication.shared.applicationState == .background ? 5.0 : 1.0)

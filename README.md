@@ -2,7 +2,7 @@
 
 给 iPhone 版 [Coda](https://github.com/91vrvd/Coda) 用的 **ListenBrainz 播放上报动态库（dylib）**。把 `CodaListenBrainz.dylib` 注入自签 IPA 即可使用，不需要越狱，也不依赖 Coda 的 JS 插件系统；注入方式与 [meizijiu-18/CodaTweak](https://github.com/meizijiu-18/CodaTweak) 相同。
 
-v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI 设置页、可拖拽的旋转唱片悬浮球，以及按 ListenBrainz 统计页风格重做的「收听洞察」页面；v2.0.1 完成正确性、数据安全、性能与构建验证优化；v2.1.0 将悬浮球改为可切换黑胶唱片/磨砂玻璃材质的旋转唱片；v2.1.2 修复播放时唱片旋转、将尺寸调回 64pt、参考半透明光泽唱片重绘纹理，并为缺失封面补充 ListenBrainz 元数据/封面查询及专辑名+歌手文字占位；v2.1.3 做了一轮正确性与工程修复：账号数据隔离、上报与待重试队列可靠性、调试日志开关、统计分页与封面缓存，并加强构建/注入脚本的校验；v2.2.0 将收听数据拆为对应 ListenBrainz 网页 Dashboard 的 Listens / Stats / Taste / Playlists / Created for You 五页，Listens 支持 Love/Hate 标记，并优化悬浮黑胶唱片质感。
+v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI 设置页、可拖拽的旋转唱片悬浮球，以及按 ListenBrainz 统计页风格重做的「收听洞察」页面；v2.0.1 完成正确性、数据安全、性能与构建验证优化；v2.1.0 将悬浮球改为可切换黑胶唱片/磨砂玻璃材质的旋转唱片；v2.1.2 修复播放时唱片旋转、将尺寸调回 64pt、参考半透明光泽唱片重绘纹理，并为缺失封面补充 ListenBrainz 元数据/封面查询及专辑名+歌手文字占位；v2.1.3 做了一轮正确性与工程修复：账号数据隔离、上报与待重试队列可靠性、调试日志开关、统计分页与封面缓存，并加强构建/注入脚本的校验；v2.2.0 将收听数据拆为对应 ListenBrainz 网页 Dashboard 的 Listens / Stats / Taste / Playlists / Created for You 五页，Listens 支持 Love/Hate 标记，并优化悬浮黑胶唱片质感；v2.2.1 修复 Taste 元数据、悬浮球封面重试与拖动手势；v2.2.2 优化封面获取速度与准确率（在线源并行竞速、尺寸分档、映射缓存、release-group 兜底、iTunes 专辑校验、列表并发限制、切歌封面交叉淡化）。
 
 ## 功能特性
 
@@ -74,9 +74,9 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 ## 下载
 
-前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.2.1，arm64，最低 iOS 16.0）。
+前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.2.2，arm64，最低 iOS 16.0）。
 
-v2.2.1 校验信息以 Release 页面为准（发布时附 `CodaListenBrainz.dylib.sha256`）。
+v2.2.2 校验信息以 Release 页面为准（发布时附 `CodaListenBrainz.dylib.sha256`）。
 
 ## 注入与自签
 
@@ -163,6 +163,7 @@ CodaListenBrainzTweak/
 
 | 版本 | 主要变化 |
 | --- | --- |
+| v2.2.2 | 封面优化：在线封面链改为 ListenBrainz/Cover Art Archive 与 iTunes 并行竞速（先到者胜、取消另一路，负缓存仅在双路失败时写入）；悬浮球取小图（CAA front-250 / iTunes 300×300）、数据页面保持高清，缓存键区分尺寸档位；metadata lookup 结果持久化缓存（上限 2000 条/180 天）跳过重复查询；lookup 带 release 元数据，CAA 增加 release-group 兜底；iTunes 结果增加专辑名相似度校验防同歌手串图；列表封面并发限制为 4 且悬浮球请求优先；本机封面索引启动预热；切歌保留上一首封面交叉淡化（约 0.25s，超时或重试耗尽切回默认唱片标，尊重减少动态效果） |
 | v2.2.1 | 真机反馈修复：Taste 请求补 `metadata=true` 并批量解析缺失元数据（歌名/歌手/专辑/封面不再显示 Recording MBID 占位）；悬浮球封面优先使用 NowPlaying artwork、失败退避重试且不被负缓存毒化、回前台/关设置页补查；修复悬浮球能点击不能拖动（pan shouldBegin 距离门导致识别器整触失败、装饰子视图拦截触摸），拖动与点击按距离区分，tick 看门狗自愈手势/窗口层级 |
 | v2.2.0 | 收听数据拆为 Dashboard 五页（Listens / Stats / Taste / Playlists / Created for You）；Listens 支持 Love/Hate 标记（feedback API，mbid/msid 均可、无标识时 metadata lookup 解析）；Taste/歌单/为你制作只读展示；悬浮黑胶质感优化（更细密沟槽、固定光源斜向高光、边缘透光、投影加强，磨砂玻璃同步提升） |
 | v2.1.3 | 正确性与工程修复：账号隔离（统计缓存、待重试队列等按账号隔离，切换/退出账号不串数据）；上报正确性与待重试队列可靠性修复；调试日志开关真正控制日志记录；收听洞察统计分页与封面缓存修复，统计时间口径统一按设备时区；构建校验加强（`verify_dylib.py` 增加 CPU 类型、最低 iOS 版本、install name、链接库与符号定义校验，`inject_lb.py` 原子输出并校验架构/最低版本、保留符号链接与权限，workflow 固定 action SHA 并收紧权限） |

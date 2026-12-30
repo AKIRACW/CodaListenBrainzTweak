@@ -139,8 +139,16 @@ private func lbListenTime(_ ts: Int) -> String {
     lbShortDateTimeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
 }
 
-/// Loads Coda's local cover first, then ListenBrainz metadata/Cover Art Archive,
-/// and finally falls back to the iTunes artwork search.
+/// Kick off Coda's local cover index scan in the background at plugin
+/// start so the first track change does not wait on index building.
+/// Non-blocking; the scan runs on a utility queue.
+func lbPrewarmCodaArtworkIndex() {
+    CodaLocalArtwork.shared.reload()
+}
+
+/// Loads Coda's local cover first, then races ListenBrainz metadata/Cover
+/// Art Archive against the iTunes artwork search (small size tier, urgent
+/// so list-page loads never crowd out the floating ball).
 func lbLoadFloatingCover(track: String, artist: String, album: String,
                          bypassNegativeCache: Bool = false,
                          completion: @escaping (UIImage?, String) -> Void) {
@@ -158,14 +166,15 @@ func lbLoadFloatingCover(track: String, artist: String, album: String,
         // after playback starts, so a later attempt can hit it locally.
         if bypassNegativeCache { CodaLocalArtwork.shared.reload() }
         if let path = CodaLocalArtwork.shared.localCover(track: cleanTrack, artist: cleanArtist, album: cleanAlbum) {
-            image = lbDownsampledImage(atPath: path)
+            image = lbDownsampledImage(atPath: path, maxPixel: LBArtworkSize.small.maxPixel)
             if image != nil { source = "Coda 本机缓存" }
         }
         if image == nil, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let loaded = await LBArtworkLoader.shared.loadWithSource(
                 source: nil, fallbackQuery: query, kind: kind,
                 artist: cleanArtist, release: cleanAlbum, track: cleanTrack,
-                token: token, bypassNegativeCache: bypassNegativeCache)
+                token: token, size: .small, urgent: true,
+                bypassNegativeCache: bypassNegativeCache)
             image = loaded.0
             source = loaded.1
         }
@@ -1399,6 +1408,16 @@ private enum LBArtworkKind: String {
     case artist, album, track
 }
 
+/// Target size tier: the 64pt floating ball fetches small covers, data
+/// pages keep higher resolution. Cache keys include the tier so a small
+/// image never satisfies a large request (or vice versa).
+private enum LBArtworkSize: String {
+    case small, large
+    var caaSuffix: String { self == .small ? "front-250" : "front-500" }
+    var iTunesPixels: Int { self == .small ? 300 : 600 }
+    var maxPixel: Int { self == .small ? 256 : 512 }
+}
+
 private actor LBArtworkLoader {
     static let shared = LBArtworkLoader()
 
@@ -1415,6 +1434,27 @@ private actor LBArtworkLoader {
     private let directory: URL
     private let negativeTTL: TimeInterval = 600
 
+    /// List pages can request dozens of covers at once; cap concurrent
+    /// non-urgent loads so they do not crowd each other (or the floating
+    /// ball, whose requests are urgent and bypass the gate).
+    private var activeListLoads = 0
+    private var listWaiters: [CheckedContinuation<Void, Never>] = []
+    private let maxConcurrentListLoads = 4
+
+    /// Persistent metadata-lookup results (normalized artist|release|track
+    /// -> MBIDs) so repeat plays skip the lookup request entirely. Stores
+    /// no token. Capped and expired like the artwork disk cache.
+    private struct MappingEntry: Codable {
+        var releaseMBID: String
+        var releaseGroupMBID: String?
+        var caaReleaseMBID: String?
+        var updatedAt: Double
+    }
+    private var mappingCache: [String: MappingEntry] = [:]
+    private let mappingFile: URL
+    private let mappingMaxEntries = 2000
+    private let mappingTTL: TimeInterval = 180 * 86400
+
     init() {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 12.0
@@ -1422,8 +1462,20 @@ private actor LBArtworkLoader {
         session = URLSession(configuration: cfg)
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        directory = caches.appendingPathComponent("CodaListenBrainz").appendingPathComponent("artwork")
+        let base = caches.appendingPathComponent("CodaListenBrainz")
+        directory = base.appendingPathComponent("artwork")
+        mappingFile = base.appendingPathComponent("mbid-mapping.json")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let data = try? Data(contentsOf: mappingFile),
+           let decoded = try? JSONDecoder().decode([String: MappingEntry].self, from: data) {
+            let cutoff = Date().timeIntervalSince1970 - mappingTTL
+            var pruned = decoded.filter { $0.value.updatedAt > cutoff }
+            if pruned.count > mappingMaxEntries {
+                let sorted = pruned.sorted { $0.value.updatedAt > $1.value.updatedAt }
+                pruned = Dictionary(uniqueKeysWithValues: Array(sorted.prefix(mappingMaxEntries)))
+            }
+            mappingCache = pruned
+        }
         let dir = directory
         _ = Task.detached(priority: .utility) {
             Self.cleanupDirectory(dir)
@@ -1452,6 +1504,68 @@ private actor LBArtworkLoader {
             }
         }
     }
+
+    // MARK: Concurrency gate (list loads)
+
+    private func acquireListSlot() async {
+        if activeListLoads < maxConcurrentListLoads {
+            activeListLoads += 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            listWaiters.append(continuation)
+        }
+        // Slot ownership transferred from the releaser; count unchanged.
+    }
+
+    private func releaseListSlot() {
+        if listWaiters.isEmpty {
+            activeListLoads = max(0, activeListLoads - 1)
+        } else {
+            listWaiters.removeFirst().resume()
+        }
+    }
+
+    // MARK: Mapping cache
+
+    private static func normalizedKeyPart(_ s: String) -> String {
+        s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                  locale: Locale(identifier: "zh_CN"))
+            .lowercased()
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+    }
+
+    private func mappingKey(artist: String, release: String, recording: String) -> String {
+        [artist, release, recording].map(Self.normalizedKeyPart).joined(separator: "|")
+    }
+
+    private func saveMappingCache() {
+        guard let data = try? JSONEncoder().encode(mappingCache) else { return }
+        let file = mappingFile
+        _ = Task.detached(priority: .utility) {
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    private func storeMapping(key: String, entry: MappingEntry) {
+        mappingCache[key] = entry
+        let cutoff = Date().timeIntervalSince1970 - mappingTTL
+        mappingCache = mappingCache.filter { $0.value.updatedAt > cutoff }
+        if mappingCache.count > mappingMaxEntries {
+            let sorted = mappingCache.sorted { $0.value.updatedAt > $1.value.updatedAt }
+            mappingCache = Dictionary(uniqueKeysWithValues: Array(sorted.prefix(mappingMaxEntries)))
+        }
+        saveMappingCache()
+    }
+
+    private func removeMapping(key: String) {
+        if mappingCache.removeValue(forKey: key) != nil {
+            saveMappingCache()
+        }
+    }
+
+    // MARK: Image cache
 
     private func hashKey(_ s: String) -> String {
         let digest = Insecure.MD5.hash(data: Data(s.utf8))
@@ -1532,90 +1646,183 @@ private actor LBArtworkLoader {
     }
 
     /// Fetch a remote cover: https only, at most 5 MB on the wire, decoded
-    /// downsampled to 512 px (covers are displayed at <= ~150 pt).
-    private func fetchRemoteImage(_ url: URL) async -> UIImage? {
+    /// downsampled to the size tier's pixel cap.
+    private func fetchRemoteImage(_ url: URL, size: LBArtworkSize) async -> UIImage? {
         guard url.scheme?.lowercased() == "https" else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 15.0
         req.setValue("CodaListenBrainzTweak/\(kLBVersion)", forHTTPHeaderField: "User-Agent")
         guard let (data, http) = await fetchData(req, maxBytes: 5 * 1024 * 1024),
               (200..<300).contains(http.statusCode) else { return nil }
-        return lbDownsampledImage(data: data)
+        return lbDownsampledImage(data: data, maxPixel: size.maxPixel)
     }
 
-    /// Resolve MBIDs through ListenBrainz metadata lookup, then fetch the
-    /// Cover Art Archive image for the matched release.
+    /// Cover Art Archive candidate URLs in preference order: the release
+    /// with known art (caa_release_mbid) or the matched release, then the
+    /// other release id, then the release-group (same album, other
+    /// editions often carry the cover the matched edition lacks).
+    private func caaCandidateURLs(releaseMBID: String, caaReleaseMBID: String?,
+                                  releaseGroupMBID: String?, size: LBArtworkSize) -> [URL] {
+        var strings: [String] = []
+        func add(_ s: String) {
+            if !strings.contains(s) { strings.append(s) }
+        }
+        let caa = (caaReleaseMBID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let primary = caa.isEmpty ? releaseMBID : caa
+        if !primary.isEmpty {
+            add("https://coverartarchive.org/release/\(primary)/\(size.caaSuffix)")
+        }
+        if !releaseMBID.isEmpty && releaseMBID != primary {
+            add("https://coverartarchive.org/release/\(releaseMBID)/\(size.caaSuffix)")
+        }
+        let rg = (releaseGroupMBID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rg.isEmpty {
+            add("https://coverartarchive.org/release-group/\(rg)/\(size.caaSuffix)")
+        }
+        if size == .large {
+            // front-500 thumbnails occasionally missing while front-250
+            // exists; only reached when the larger candidates failed.
+            for s in Array(strings) where s.contains("front-500") {
+                add(s.replacingOccurrences(of: "front-500", with: "front-250"))
+            }
+        }
+        return strings.compactMap { URL(string: $0) }
+    }
+
+    private func fetchCAA(releaseMBID: String, caaReleaseMBID: String?,
+                          releaseGroupMBID: String?, size: LBArtworkSize) async -> UIImage? {
+        for url in caaCandidateURLs(releaseMBID: releaseMBID, caaReleaseMBID: caaReleaseMBID,
+                                    releaseGroupMBID: releaseGroupMBID, size: size) {
+            if Task.isCancelled { return nil }
+            if let img = await fetchRemoteImage(url, size: size) { return img }
+        }
+        return nil
+    }
+
+    /// One lane of the online race. Side effects (negative cache, image
+    /// store) are left to the caller so a lane cancelled after losing the
+    /// race cannot poison caches; the mapping cache is the exception, as a
+    /// resolved mapping stays useful even if iTunes won this time.
+    private struct LBLaneResult {
+        var image: UIImage?
+        var negativeWorthy: Bool
+        var usedMapping: Bool
+    }
+
+    /// Resolve MBIDs (persistent mapping cache first, then ListenBrainz
+    /// metadata lookup with release metadata so release_group_mbid /
+    /// caa_release_mbid are available), then fetch the Cover Art Archive
+    /// image. Caller guarantees artist/recording/token are non-empty and
+    /// has already checked image/negative caches.
     private func listenBrainzCover(artist: String, release: String, recording: String,
-                                   token: String, bypassNegativeCache: Bool = false) async -> UIImage? {
-        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanRelease = release.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanRecording = recording.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanArtist.isEmpty, !cleanRecording.isEmpty, !cleanToken.isEmpty else { return nil }
-        let key = "lb:\(cleanArtist.lowercased())|\(cleanRelease.lowercased())|\(cleanRecording.lowercased())"
-        if !bypassNegativeCache && isNegative(key) { return nil }
-        if let img = cachedImage(for: key) { return img }
+                                   token: String, size: LBArtworkSize) async -> LBLaneResult {
+        let mKey = mappingKey(artist: artist, release: release, recording: recording)
+        if let entry = mappingCache[mKey],
+           Date().timeIntervalSince1970 - entry.updatedAt <= mappingTTL {
+            let img = await fetchCAA(releaseMBID: entry.releaseMBID,
+                                     caaReleaseMBID: entry.caaReleaseMBID,
+                                     releaseGroupMBID: entry.releaseGroupMBID, size: size)
+            return LBLaneResult(image: img, negativeWorthy: img == nil, usedMapping: true)
+        }
 
         var comps = URLComponents(string: "https://api.listenbrainz.org/1/metadata/lookup/")
         var items = [
-            URLQueryItem(name: "artist_name", value: cleanArtist),
-            URLQueryItem(name: "recording_name", value: cleanRecording)
+            URLQueryItem(name: "artist_name", value: artist),
+            URLQueryItem(name: "recording_name", value: recording),
+            // Plain lookup returns no release_group_mbid/caa_release_mbid;
+            // release metadata adds both (nested under metadata.release).
+            URLQueryItem(name: "metadata", value: "true"),
+            URLQueryItem(name: "inc", value: "release")
         ]
-        if !cleanRelease.isEmpty {
-            items.append(URLQueryItem(name: "release_name", value: cleanRelease))
+        if !release.isEmpty {
+            items.append(URLQueryItem(name: "release_name", value: release))
         }
         comps?.queryItems = items
-        guard let lookupURL = comps?.url else { return nil }
+        guard let lookupURL = comps?.url else {
+            return LBLaneResult(image: nil, negativeWorthy: true, usedMapping: false)
+        }
         var req = URLRequest(url: lookupURL)
         req.httpMethod = "GET"
         req.timeoutInterval = 12.0
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("CodaListenBrainzTweak/\(kLBVersion)", forHTTPHeaderField: "User-Agent")
-        req.setValue("Token \(cleanToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("Token \(token)", forHTTPHeaderField: "Authorization")
 
         guard let (data, http) = await fetchData(req, maxBytes: 1024 * 1024) else {
-            markNegative(key)
-            return nil
+            return LBLaneResult(image: nil, negativeWorthy: true, usedMapping: false)
         }
         if http.statusCode == 401 || http.statusCode == 403 {
             // Do not cache auth failures; the token may be updated shortly.
-            return nil
+            return LBLaneResult(image: nil, negativeWorthy: false, usedMapping: false)
         }
         guard (200..<300).contains(http.statusCode),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let mbid = (obj["release_mbid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !mbid.isEmpty else {
-            markNegative(key)
-            return nil
+            return LBLaneResult(image: nil, negativeWorthy: true, usedMapping: false)
         }
-        let coverStrings = [
-            "https://coverartarchive.org/release/\(mbid)/front-500",
-            "https://coverartarchive.org/release/\(mbid)/front-250"
-        ]
-        for coverString in coverStrings {
-            guard let coverURL = URL(string: coverString),
-                  let img = await fetchRemoteImage(coverURL) else { continue }
-            storeImage(img, for: key)
-            return img
+        // release_group_mbid / caa_release_mbid may sit at top level or
+        // nested in the release metadata; accept either shape.
+        let releaseMeta = ((obj["metadata"] as? [String: Any])?["release"] as? [String: Any])
+            ?? (obj["release"] as? [String: Any]) ?? [:]
+        func metaString(_ key: String) -> String? {
+            let raw = (obj[key] as? String) ?? (releaseMeta[key] as? String)
+            let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty == false) ? trimmed : nil
         }
-        markNegative(key)
-        return nil
+        let entry = MappingEntry(releaseMBID: mbid,
+                                 releaseGroupMBID: metaString("release_group_mbid"),
+                                 caaReleaseMBID: metaString("caa_release_mbid"),
+                                 updatedAt: Date().timeIntervalSince1970)
+        storeMapping(key: mKey, entry: entry)
+        let img = await fetchCAA(releaseMBID: entry.releaseMBID,
+                                 caaReleaseMBID: entry.caaReleaseMBID,
+                                 releaseGroupMBID: entry.releaseGroupMBID, size: size)
+        return LBLaneResult(image: img, negativeWorthy: img == nil, usedMapping: false)
+    }
+
+    private enum LaneOutcome {
+        case listenBrainz(LBLaneResult)
+        case iTunes(UIImage?)
+    }
+
+    private struct RaceResult {
+        var image: UIImage?
+        var source: String = ""
+        var storeKey: String = ""
+        var lbResult: LBLaneResult?
+        var iTunesFailed = false
+    }
+
+    /// Adjust a Cover Art Archive source URL to the requested size tier
+    /// (page coverURLs are built as front-250; large pages upgrade to
+    /// front-500, the floating ball downgrades to front-250).
+    private func sizeAdjustedSource(_ source: String, size: LBArtworkSize) -> String {
+        guard source.contains("coverartarchive.org") else { return source }
+        switch size {
+        case .large:
+            return source.replacingOccurrences(of: "/front-250", with: "/front-500")
+        case .small:
+            return source.replacingOccurrences(of: "/front-500", with: "/front-250")
+        }
     }
 
     private func readImage(source: String?, fallbackQuery: String?, kind: LBArtworkKind,
                            artist: String, release: String, track: String, token: String,
+                           size: LBArtworkSize,
                            bypassNegativeCache: Bool = false) async -> (UIImage?, String) {
         if let source = source, !source.isEmpty {
-            let srcKey = "src:" + source
+            let effective = sizeAdjustedSource(source, size: size)
+            let srcKey = "src:\(size.rawValue):" + effective
             if bypassNegativeCache || !isNegative(srcKey) {
                 if let img = cachedImage(for: srcKey) { return (img, "封面缓存") }
-                if source.hasPrefix("/") || source.hasPrefix("file://") {
-                    let path = source.hasPrefix("file://") ? (URL(string: source)?.path ?? source) : source
-                    if let img = lbDownsampledImage(atPath: path) {
+                if effective.hasPrefix("/") || effective.hasPrefix("file://") {
+                    let path = effective.hasPrefix("file://") ? (URL(string: effective)?.path ?? effective) : effective
+                    if let img = lbDownsampledImage(atPath: path, maxPixel: size.maxPixel) {
                         memorySet(img, for: srcKey)
                         return (img, "本机文件")
                     }
-                } else if let url = URL(string: source), let scheme = url.scheme?.lowercased(),
+                } else if let url = URL(string: effective), let scheme = url.scheme?.lowercased(),
                           scheme == "http" || scheme == "https" {
                     // Never download covers over plain http: upgrade to
                     // https and let the fallback chain handle failures.
@@ -1625,7 +1832,7 @@ private actor LBArtworkLoader {
                         comps?.scheme = "https"
                         secureURL = comps?.url
                     }
-                    if let secureURL = secureURL, let img = await fetchRemoteImage(secureURL) {
+                    if let secureURL = secureURL, let img = await fetchRemoteImage(secureURL, size: size) {
                         storeImage(img, for: srcKey)
                         return (img, "封面 URL")
                     }
@@ -1634,38 +1841,102 @@ private actor LBArtworkLoader {
             }
         }
 
-        if let img = await listenBrainzCover(artist: artist, release: release,
-                                             recording: track, token: token,
-                                             bypassNegativeCache: bypassNegativeCache) {
-            return (img, "ListenBrainz/Cover Art Archive")
+        // Online chain: ListenBrainz/CAA and iTunes race in parallel; the
+        // first qualified cover wins and cancels the other lane. Negative
+        // cache entries are written only when every lane that ran failed.
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = (fallbackQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedArtist = artist.isEmpty && kind == .artist ? query : artist
+        let canLB = !artist.isEmpty && !track.isEmpty && !cleanToken.isEmpty
+        let canITunes = !query.isEmpty
+            && !expectedArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard canLB || canITunes else { return (nil, "无可用查询") }
+
+        let lbKey = "lb:\(size.rawValue):\(artist.lowercased())|\(release.lowercased())|\(track.lowercased())"
+        let qKey = "q:\(size.rawValue):\(kind.rawValue):\(query)"
+        if canLB, let img = cachedImage(for: lbKey) { return (img, "封面缓存") }
+        if canITunes, let img = cachedImage(for: qKey) { return (img, "封面缓存") }
+
+        let lbEligible = canLB && (bypassNegativeCache || !isNegative(lbKey))
+        let iTunesEligible = canITunes && (bypassNegativeCache || !isNegative(qKey))
+        guard lbEligible || iTunesEligible else { return (nil, "负缓存") }
+        let racing = lbEligible && iTunesEligible
+
+        let race: RaceResult = await withTaskGroup(of: LaneOutcome.self) { group in
+            if lbEligible {
+                group.addTask {
+                    .listenBrainz(await self.listenBrainzCover(artist: artist, release: release,
+                                                               recording: track, token: cleanToken,
+                                                               size: size))
+                }
+            }
+            if iTunesEligible {
+                group.addTask {
+                    .iTunes(await self.searchArtwork(query: query, kind: kind,
+                                                     expectedArtist: expectedArtist,
+                                                     expectedAlbum: release,
+                                                     expectedTrack: track, size: size))
+                }
+            }
+            var result = RaceResult()
+            for await outcome in group {
+                switch outcome {
+                case .listenBrainz(let lane):
+                    result.lbResult = lane
+                    if let img = lane.image, result.image == nil {
+                        result.image = img
+                        result.source = racing ? "ListenBrainz/Cover Art Archive（竞速胜出）"
+                                               : "ListenBrainz/Cover Art Archive"
+                        result.storeKey = lbKey
+                        group.cancelAll()
+                    }
+                case .iTunes(let img):
+                    if let img = img, result.image == nil {
+                        result.image = img
+                        result.source = racing ? "iTunes Search（竞速胜出）" : "iTunes Search"
+                        result.storeKey = qKey
+                        group.cancelAll()
+                    } else if img == nil {
+                        result.iTunesFailed = true
+                    }
+                }
+            }
+            return result
         }
 
-        guard let query = fallbackQuery, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return (nil, "无可用查询")
+        if let img = race.image {
+            storeImage(img, for: race.storeKey)
+            return (img, race.source)
         }
-        let qkey = "q:\(kind.rawValue):\(query)"
-        if !bypassNegativeCache && isNegative(qkey) { return (nil, "负缓存") }
-        if let img = cachedImage(for: qkey) { return (img, "封面缓存") }
-        // For artist lookups the query itself is the artist name.
-        let expectedArtist = artist.isEmpty && kind == .artist ? query : artist
-        if let img = await searchArtwork(query: query, kind: kind, expectedArtist: expectedArtist) {
-            storeImage(img, for: qkey)
-            return (img, "iTunes Search")
+        if let lane = race.lbResult, lane.negativeWorthy {
+            markNegative(lbKey)
+            // A cached mapping that keeps yielding no art may be stale or
+            // wrong; a bypassing retry (floating ball) drops it so the
+            // next attempt re-runs the lookup instead of failing forever.
+            if bypassNegativeCache && lane.usedMapping {
+                removeMapping(key: mappingKey(artist: artist, release: release, recording: track))
+            }
         }
-        markNegative(qkey)
+        if race.iTunesFailed {
+            markNegative(qKey)
+        }
         return (nil, "在线封面链未命中")
     }
 
     func load(source: String?, fallbackQuery: String?, kind: LBArtworkKind,
               artist: String = "", release: String = "", track: String = "",
-              token: String = "") async -> UIImage? {
+              token: String = "", size: LBArtworkSize = .large,
+              urgent: Bool = false) async -> UIImage? {
         await loadWithSource(source: source, fallbackQuery: fallbackQuery, kind: kind,
-                             artist: artist, release: release, track: track, token: token).0
+                             artist: artist, release: release, track: track, token: token,
+                             size: size, urgent: urgent).0
     }
 
     func loadWithSource(source: String?, fallbackQuery: String?, kind: LBArtworkKind,
                         artist: String = "", release: String = "", track: String = "",
-                        token: String = "", bypassNegativeCache: Bool = false) async -> (UIImage?, String) {
+                        token: String = "", size: LBArtworkSize = .large,
+                        urgent: Bool = false,
+                        bypassNegativeCache: Bool = false) async -> (UIImage?, String) {
         let trimmedSource = (source ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedQuery = (fallbackQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1673,11 +1944,11 @@ private actor LBArtworkLoader {
         let cleanTrack = track.trimmingCharacters(in: .whitespacesAndNewlines)
         let mergeKey: String
         if !trimmedSource.isEmpty {
-            mergeKey = "src:" + trimmedSource
+            mergeKey = "src:\(size.rawValue):" + sizeAdjustedSource(trimmedSource, size: size)
         } else if !cleanArtist.isEmpty && !cleanTrack.isEmpty {
-            mergeKey = "lb:\(cleanArtist.lowercased())|\(cleanRelease.lowercased())|\(cleanTrack.lowercased())"
+            mergeKey = "lb:\(size.rawValue):\(cleanArtist.lowercased())|\(cleanRelease.lowercased())|\(cleanTrack.lowercased())"
         } else if !trimmedQuery.isEmpty {
-            mergeKey = "q:\(kind.rawValue):\(trimmedQuery)"
+            mergeKey = "q:\(size.rawValue):\(kind.rawValue):\(trimmedQuery)"
         } else {
             return (nil, "无可用查询")
         }
@@ -1688,11 +1959,15 @@ private actor LBArtworkLoader {
             if merged.0 != nil || !bypassNegativeCache { return merged }
         }
         let task = Task<(UIImage?, String), Never> { [self] in
-            await self.readImage(source: trimmedSource.isEmpty ? nil : trimmedSource,
-                                 fallbackQuery: trimmedQuery.isEmpty ? nil : trimmedQuery,
-                                 kind: kind,
-                                 artist: cleanArtist, release: cleanRelease, track: cleanTrack,
-                                 token: token, bypassNegativeCache: bypassNegativeCache)
+            if !urgent { await self.acquireListSlot() }
+            let result = await self.readImage(source: trimmedSource.isEmpty ? nil : trimmedSource,
+                                              fallbackQuery: trimmedQuery.isEmpty ? nil : trimmedQuery,
+                                              kind: kind,
+                                              artist: cleanArtist, release: cleanRelease, track: cleanTrack,
+                                              token: token, size: size,
+                                              bypassNegativeCache: bypassNegativeCache)
+            if !urgent { await self.releaseListSlot() }
+            return result
         }
         inFlight[mergeKey] = task
         let result = await task.value
@@ -1732,7 +2007,72 @@ private actor LBArtworkLoader {
         return false
     }
 
-    private func searchArtwork(query: String, kind: LBArtworkKind, expectedArtist: String) async -> UIImage? {
+    /// Title normalization for album/track validation: fold case/width,
+    /// drop bracketed segments and feat. credits, drop version suffixes
+    /// ("- Single", "- Deluxe Edition", trailing "Remastered"...) so
+    /// edition differences do not reject the right cover.
+    private static func normalizedTitle(_ s: String) -> String {
+        var t = s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                          locale: Locale(identifier: "zh_CN")).lowercased()
+        for pair in [("(", ")"), ("[", "]"), ("【", "】"), ("（", "）")] {
+            while let open = t.range(of: pair.0),
+                  let close = t.range(of: pair.1, range: open.lowerBound..<t.endIndex) {
+                t.removeSubrange(open.lowerBound..<close.upperBound)
+            }
+        }
+        for marker in [" feat.", " feat ", " featuring ", " ft.", " ft "] {
+            if let r = t.range(of: marker) {
+                t = String(t[..<r.lowerBound])
+            }
+        }
+        if let r = t.range(of: " - ") {
+            let suffix = String(t[r.upperBound...])
+            let keywords = ["single", "ep", "deluxe", "remaster", "explicit", "clean",
+                            "bonus", "edition", "version", "live", "acoustic",
+                            "instrumental", "remix", "sped", "slowed", "anniversary",
+                            "expanded", "mono", "stereo", "radio edit"]
+            if keywords.contains(where: { suffix.contains($0) }) {
+                t = String(t[..<r.lowerBound])
+            }
+        }
+        var tokens = t.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        let tailWords: Set<String> = ["deluxe", "remastered", "remaster", "explicit", "clean",
+                                      "bonus", "edition", "version", "anniversary",
+                                      "expanded", "single", "ep"]
+        while tokens.count > 1, let last = tokens.last, tailWords.contains(last) {
+            tokens.removeLast()
+        }
+        return tokens.joined()
+    }
+
+    /// Loose title similarity: exact after normalization, containment with
+    /// a length-ratio guard (so "Love" does not match "Love Story"), or
+    /// character-bigram Dice for longer titles with small edits.
+    private func titlesSimilar(_ a: String, _ b: String) -> Bool {
+        let x = Self.normalizedTitle(a)
+        let y = Self.normalizedTitle(b)
+        if x.isEmpty || y.isEmpty { return false }
+        if x == y { return true }
+        let shorter = min(x.count, y.count)
+        let longer = max(x.count, y.count)
+        if x.contains(y) || y.contains(x) {
+            return shorter >= 4 || Double(shorter) / Double(longer) >= 0.6
+        }
+        guard longer >= 5 else { return false }
+        func bigrams(_ s: String) -> Set<String> {
+            let chars = Array(s)
+            guard chars.count >= 2 else { return [s] }
+            return Set((0..<(chars.count - 1)).map { String(chars[$0...($0 + 1)]) })
+        }
+        let bx = bigrams(x)
+        let by = bigrams(y)
+        let dice = 2.0 * Double(bx.intersection(by).count) / Double(bx.count + by.count)
+        return dice >= 0.62
+    }
+
+    private func searchArtwork(query: String, kind: LBArtworkKind, expectedArtist: String,
+                               expectedAlbum: String, expectedTrack: String,
+                               size: LBArtworkSize) async -> UIImage? {
         // Without a known artist the result cannot be validated, and an
         // unvalidated first hit is too often another artist's cover.
         guard !expectedArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -1750,21 +2090,49 @@ private actor LBArtworkLoader {
               (200..<300).contains(http.statusCode),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = obj["results"] as? [[String: Any]] else { return nil }
-        var art: String?
+        // Artist must match; when album (or track) info is known it must
+        // also be similar, so the same artist's other album does not win.
+        // Exact title matches outrank loose ones.
+        var best: (score: Int, art: String)?
         for r in results {
             guard let resultArtist = r["artistName"] as? String,
                   artistMatches(resultArtist, expected: expectedArtist),
                   let s = r["artworkUrl100"] as? String, !s.isEmpty else { continue }
-            art = s
-            break
+            var score = 1
+            let collection = (r["collectionName"] as? String) ?? ""
+            let trackName = (r["trackName"] as? String) ?? ""
+            if !expectedAlbum.isEmpty && !collection.isEmpty {
+                if Self.normalizedTitle(collection) == Self.normalizedTitle(expectedAlbum) {
+                    score = 3
+                } else if titlesSimilar(collection, expectedAlbum) {
+                    score = 2
+                } else {
+                    continue
+                }
+            } else if kind == .track && !expectedTrack.isEmpty && !trackName.isEmpty {
+                if Self.normalizedTitle(trackName) == Self.normalizedTitle(expectedTrack) {
+                    score = 3
+                } else if titlesSimilar(trackName, expectedTrack) {
+                    score = 2
+                } else {
+                    continue
+                }
+            }
+            if best == nil || score > (best?.score ?? 0) {
+                best = (score, s)
+                if score == 3 { break }
+            }
         }
-        guard var artURLString = art else { return nil }
+        guard var artURLString = best?.art else { return nil }
+        let pixels = size.iTunesPixels
         if artURLString.contains("100x100bb") {
-            artURLString = artURLString.replacingOccurrences(of: "100x100bb", with: "400x400bb")
+            artURLString = artURLString.replacingOccurrences(of: "100x100bb", with: "\(pixels)x\(pixels)bb")
+        } else if artURLString.contains("100x100") {
+            artURLString = artURLString.replacingOccurrences(of: "100x100", with: "\(pixels)x\(pixels)")
         }
         guard let artURL = URL(string: artURLString) else { return nil }
         // fetchRemoteImage enforces https, the 5 MB cap and downsampling.
-        return await fetchRemoteImage(artURL)
+        return await fetchRemoteImage(artURL, size: size)
     }
 }
 
