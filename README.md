@@ -61,12 +61,12 @@ v2.0.0 起项目为 **纯 Swift 实现**：自动上报播放记录、SwiftUI �
 
 ## 下载
 
-前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.1.0，arm64，最低 iOS 16.0）。
+前往 [Releases](https://github.com/AKIRACW/CodaListenBrainzTweak/releases/latest) 下载最新版 `CodaListenBrainz.dylib`（当前 v2.1.1，arm64，最低 iOS 16.0）。
 
-v2.1.0 校验信息：
+v2.1.1 校验信息：
 
-- SHA-256：`05040C2C3C4C219C9170329FC1BDF547B0C4A84A7771AB222CA881B796495F07`
-- 大小：1,698,112 字节
+- SHA-256：`2ADA261D084C8D9D5519D8A8B7EC536B75DF7D293B905C97789AB4D3173C06B8`
+- 大小：1,699,056 字节
 
 ## 注入与自签
 
@@ -153,6 +153,7 @@ CodaListenBrainzTweak/
 
 | 版本 | 主要变化 |
 | --- | --- |
+| v2.1.1 | 修复通过下滑手势关闭 ListenBrainz 设置页后悬浮球不重新显示的问题：强引用设置页控制器、监听自适应弹窗下滑关闭回调并增强关闭状态检测 |
 | v2.1.0 | 悬浮球改为可旋转唱片：黑胶/磨砂玻璃两种外圈材质、中间显示当前专辑封面、播放时旋转暂停时停止；尺寸加大到 76pt，保留拖拽吸边与状态点；设置页新增外圈材质切换 |
 | v2.0.1 | 正确性/数据安全：自然周（周一起始）、图表区间修正、全量分页至 10 万条并提示截断、4xx 永久失败不阻塞重试队列、重试指数退避、Keychain 存 Token、清除 Token/退出账号、401/403 匿名回退、切换账号清队列；性能/体验：后台线程解析与聚合、封面请求合并与缓存清理、本地封面前台刷新、最近收听封面、设置页状态区独立刷新与滑杆松手提交；工程：Mach-O 构造入口自动校验、SHA-256 产物、workflow 路径忽略与废弃 API 清理 |
 | v2.0.0 | 纯 Swift 重写（移除 Objective-C 与菜单注入）；按 ListenBrainz 统计页重做收听洞察，支持 7 个时间范围、本地缓存优先、歌手/专辑图片；兼容 v1.6.0 旧缓存；悬浮球加大到 64pt 并支持拖拽吸边 |
