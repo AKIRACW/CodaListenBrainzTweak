@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.2.8" // 60pt disc, no status dot
+let kLBVersion = "2.2.9" // rate-0 progress confirmation + log export
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -136,6 +136,17 @@ private final class LBTrackState {
     var lastProgressAt: Double = 0
     var lastAdvanceAt: Double = 0
     var listenedSeconds: Double = 0
+    /// 首次检测到曲目的墙钟与进度：确认迟到（rate=0 / NowPlaying 信息长时间
+    /// 不刷新）时据此判断进度增量是真播放还是 seek，并补计已听。
+    var firstSeenAt: Double = 0
+    var firstElapsed: Double = 0
+    /// 进度锚点：上次进度发生变化的采样点。进度冻结后跳变时，用锚点以来
+    /// 的墙钟与进度增量对账，区分信息陈旧（增量≈墙钟）与 seek（增量≫墙钟）。
+    var progressAnchorAt: Double = 0
+    var progressAnchorElapsed: Double = 0
+    var creditedSinceAnchor: Double = 0
+    /// rate=0 但进度在推进时推断的播放状态（Coda 有时不报 rate）。
+    var progressPlaying = false
     var startedAt: Double = 0
     /// 插件实际确认开始播放的时刻；listened_at 以此为准（见 maybeSubmitCurrentTrack）。
     var confirmedAt: Double = 0
@@ -1506,6 +1517,29 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         NotificationCenter.default.post(name: Notification.Name(kLBLogChangedNotification), object: nil)
     }
 
+    /// 生成日志导出文件（临时目录 .txt），供系统分享保存到「文件」App。
+    /// 内容含版本与导出时间头 + 全部日志行。失败返回 nil。
+    func makeLogExportFile() -> URL? {
+        let now = Date()
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.dateFormat = "yyyyMMdd-HHmm"
+        let name = "CodaListenBrainz-log-\(stamp.string(from: now)).txt"
+        let header = DateFormatter()
+        header.locale = Locale(identifier: "en_US_POSIX")
+        header.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let body = "CodaListenBrainz v\(kLBVersion) 调试日志\n导出时间：\(header.string(from: now))\n\n"
+            + logsText + "\n"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        do {
+            try body.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            appendLog("日志导出失败: \(error.localizedDescription)", isError: true)
+            return nil
+        }
+    }
+
     private func postStateChange() {
         if !Thread.isMainThread {
             DispatchQueue.main.async { [weak self] in self?.postStateChange() }
@@ -1965,6 +1999,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         let cap = cur.duration > 1.0 ? cur.duration + 5.0 : 600.0
         if credited > cap { credited = cap }
         cur.listenedSeconds += credited
+        cur.creditedSinceAnchor += credited
         cur.lastObservedAt = now
         maybeSubmitCurrentTrack()
     }
@@ -2015,8 +2050,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             let durationConflict = duration > 1.0 && existing.duration > 1.0 &&
                 abs(duration - existing.duration) > max(4.0, existing.duration * 0.08)
             let dtSinceObserved = max(0.0, now - existing.lastObservedAt)
-            let expectedElapsed = existing.lastElapsed +
-                (existing.lastRate > 0.05 ? dtSinceObserved * existing.lastRate : 0.0)
+            let effectiveRate = existing.lastRate > 0.05 ? existing.lastRate
+                : (existing.progressPlaying ? 1.0 : 0.0)
+            let expectedElapsed = existing.lastElapsed + dtSinceObserved * effectiveRate
             let progressContinuous = abs(elapsed - expectedElapsed) <=
                 max(2.5, dtSinceObserved * 0.5 + 1.5)
             let elapsedReset = elapsed < 2.0 && existing.lastElapsed > 2.0
@@ -2068,6 +2104,10 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             fresh.lastAdvanceAt = now
             fresh.lastRate = rate
             fresh.startedAt = now
+            fresh.firstSeenAt = now
+            fresh.firstElapsed = elapsed
+            fresh.progressAnchorAt = now
+            fresh.progressAnchorElapsed = elapsed
             currentTrack = fresh
             cur = fresh
             appendLog(String(format: "检测到曲目: %@ - %@ | 时长 %.0fs | %@ rate %.2f 进度 %.1fs",
@@ -2128,26 +2168,58 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         let inBackground = appState == .background
 
         if !current.confirmed {
-            let elapsedAdvanced = ratePlaying && elapsed > current.lastElapsed + 0.03
+            // Coda 有时长时间报 rate=0 且 NowPlaying 进度冻结（如整首歌 91s
+            // 后才刷新到 90.3s），只靠 rate 会迟迟不确认、已听从确认时刻起算
+            // 导致漏报。因此进度推进本身也作为播放证据，并对迟到确认补计：
+            // 自首次检测以来进度增量不超过墙钟流逝（+容差）说明一直在播，
+            // 补计增量；增量远超墙钟是 seek 跳过，只计最近一段真实推进。
+            let segmentDelta = elapsed - current.lastElapsed
+            let segmentWall = max(0.0, now - current.lastObservedAt)
+            let progressAdvanced = segmentDelta > 0.03
+            let plausibleAdvance = progressAdvanced &&
+                segmentDelta <= segmentWall * 4.0 + 2.0
+            let anchorWall = max(0.0, now - current.firstSeenAt)
+            let anchorDelta = elapsed - current.firstElapsed
+            let staleJumpPlaying = progressAdvanced && anchorDelta > 0.03 &&
+                anchorDelta <= anchorWall + max(3.0, anchorWall * 0.10)
             let backgroundPlaying = ratePlaying && (inBackground || (gHasSeenPlayback && appState != .active))
-            if elapsedAdvanced || backgroundPlaying {
+            if (ratePlaying && progressAdvanced) || plausibleAdvance ||
+                staleJumpPlaying || backgroundPlaying {
+                var backCredit = 0.0
+                if anchorDelta > 0.03 &&
+                    anchorDelta <= anchorWall + max(3.0, anchorWall * 0.10) {
+                    backCredit = anchorDelta
+                } else if plausibleAdvance {
+                    backCredit = segmentDelta
+                }
+                if current.duration > 1.0 {
+                    backCredit = min(backCredit, current.duration)
+                }
                 current.confirmed = true
                 gHasSeenPlayback = true
-                current.confirmedAt = now
-                // startedAt 是按 elapsed 回推的理论开始，仅作参考：elapsed 可能含
-                // 拖动进度，不能当作已听时间，listened_at 不使用它。
+                // 补计时把确认时刻回推到实际开始附近，listened_at 才准确；
+                // 无补计时仍为确认时刻，不被 seek 后的 elapsed 污染。
+                current.confirmedAt = now - backCredit
                 current.startedAt = now - max(0.0, elapsed)
                 current.lastProgressAt = now
                 current.lastAdvanceAt = now
                 current.lastObservedAt = now
                 current.lastElapsed = elapsed
                 current.lastRate = rate
-                current.listenedSeconds = 0
-                let source = (backgroundPlaying && !elapsedAdvanced) ? "后台判定" : "进度推进"
-                appendLog(String(format: "▶ 开始播放（%@）: %@ - %@ | 时长 %.0fs | 进度 %.1fs",
-                                 source, current.title, current.artist, current.duration, elapsed))
+                current.listenedSeconds = backCredit
+                current.progressAnchorAt = now
+                current.progressAnchorElapsed = elapsed
+                current.creditedSinceAnchor = 0
+                current.progressPlaying = progressAdvanced
+                let source = (backgroundPlaying && !progressAdvanced) ? "后台判定"
+                    : (staleJumpPlaying && !plausibleAdvance ? "进度补计" : "进度推进")
+                appendLog(String(format: "▶ 开始播放（%@）: %@ - %@ | 时长 %.0fs | 进度 %.1fs%@",
+                                 source, current.title, current.artist, current.duration, elapsed,
+                                 backCredit > 1.0 ? String(format: " | 补计已听 %.0fs", backCredit) : ""))
                 persistCurrentTrack(force: true)
                 sendPlayingNowIfNeeded(for: current)
+                // 补计后可能已达门槛（如听了大半才确认），立即提交 single。
+                maybeSubmitCurrentTrack()
                 postStateChange()
             } else {
                 current.lastElapsed = elapsed
@@ -2158,15 +2230,49 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             return
         }
 
-        if elapsed > current.lastElapsed + 0.03 {
+        // 已听对账：rate>0 时墙钟结算已在 creditCurrentTrackUpToNow 计入；
+        // rate=0 时靠进度推进计入。进度冻结后跳变时用锚点对账：锚点以来
+        // 增量不超过墙钟（+容差）是信息陈旧期间的真实播放，补齐差额；
+        // 增量远超墙钟是 seek，跳过部分不计。creditedSinceAnchor 防重复补计。
+        let segmentDelta = elapsed - current.lastElapsed
+        if segmentDelta > 0.03 {
             current.lastAdvanceAt = now
+            current.progressPlaying = true
+            let anchorWall = max(0.0, now - current.progressAnchorAt)
+            let anchorDelta = elapsed - current.progressAnchorElapsed
+            if anchorDelta > 0.03 &&
+                anchorDelta <= anchorWall + max(3.0, anchorWall * 0.10) {
+                var extra = anchorDelta - current.creditedSinceAnchor
+                if current.duration > 1.0 {
+                    extra = min(extra, max(0.0, current.duration + 5.0 - current.listenedSeconds))
+                }
+                if extra > 0.03 {
+                    current.listenedSeconds += extra
+                    if extra > 3.0 {
+                        appendLog(String(format: "进度补计已听 +%.0fs（累计 %.0fs）: %@ - %@",
+                                         extra, current.listenedSeconds,
+                                         current.title, current.artist))
+                    }
+                }
+            }
+            current.progressAnchorAt = now
+            current.progressAnchorElapsed = elapsed
+            current.creditedSinceAnchor = 0
+        } else if segmentDelta < -0.03 {
+            // 拖回/seek 回退：重置锚点，后续推进重新对账（重播判定在上方）。
+            current.progressAnchorAt = now
+            current.progressAnchorElapsed = elapsed
+            current.creditedSinceAnchor = 0
+        } else if !ratePlaying && now - current.lastAdvanceAt > 2.5 {
+            current.progressPlaying = false
         }
         current.lastObservedAt = now
         current.lastElapsed = elapsed
         current.lastRate = rate
         // playing_now 失败后 playingNowSent 会被重置，播放中（含暂停恢复后的
         // 下一次 tick/swizzle）在此补发；尝试间隔由 lastPlayingNowAttemptAt 节流。
-        if ratePlaying { sendPlayingNowIfNeeded(for: current) }
+        // rate=0 但进度推进同样视为播放中。
+        if ratePlaying || current.progressPlaying { sendPlayingNowIfNeeded(for: current) }
         maybeSubmitCurrentTrack()
         persistCurrentTrack(force: false)
         syncFloatingRecord()
@@ -2256,6 +2362,10 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         track.lastObservedAt = now
         track.lastProgressAt = now
         track.lastAdvanceAt = now
+        track.firstSeenAt = now
+        track.firstElapsed = track.lastElapsed
+        track.progressAnchorAt = now
+        track.progressAnchorElapsed = track.lastElapsed
         currentTrack = track
         appendLog(String(format: "恢复上次曲目状态: %@ - %@ | 已听 %.0fs | 已上报:%@",
                          track.title, track.artist, track.listenedSeconds,

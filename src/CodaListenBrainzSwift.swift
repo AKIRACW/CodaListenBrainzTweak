@@ -438,6 +438,14 @@ struct CodaLBRootView: View {
             .disabled(model.validating)
 
             if !model.token.isEmpty || !model.userName.isEmpty {
+                Button {
+                    exportFile = LBManager.makeLogExportFile().map { LBExportFile(url: $0) }
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .disabled(text.isEmpty)
+                .accessibilityLabel("导出日志")
+
                 Button(role: .destructive) {
                     model.clearAccount()
                 } label: {
@@ -615,9 +623,15 @@ private struct LBStatusSection: View {
 
 // MARK: - Logs
 
+private struct LBExportFile: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
 private struct CodaLBLogsView: View {
     @State private var text: String = ""
     @State private var copied: Bool = false
+    @State private var exportFile: LBExportFile?
     private let logChanged = NotificationCenter.default.publisher(
         for: Notification.Name("CodaLBLogDidChangeNotification")
     )
@@ -668,6 +682,9 @@ private struct CodaLBLogsView: View {
                 }
                 .disabled(text.isEmpty)
             }
+        }
+        .sheet(item: $exportFile) { file in
+            LBActivityShareView(items: [file.url])
         }
         .onAppear {
             text = LBManager.logsText
