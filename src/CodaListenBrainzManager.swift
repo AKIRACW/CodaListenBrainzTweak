@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.3.0" // drag quick playback controls
+let kLBVersion = "2.3.1" // liquid-glass quick buttons, drag-away hide
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -1026,28 +1026,54 @@ private enum LBPlayerControl {
 /// One circular glass quick-action button shown around the disc while
 /// dragging. Purely decorative hit target: the disc's pan gesture does
 /// the tracking, these views never receive touches themselves.
+/// iOS 26+ uses the system Liquid Glass effect (UIGlassEffect, created
+/// dynamically so building against an older SDK still works); older
+/// systems fall back to a systemMaterial blur.
 private final class LBQuickActionView: UIView {
+    static let diameter: CGFloat = 38.0
     let action: LBQuickAction
-    private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+    private let effectView: UIVisualEffectView
+    /// The UIGlassEffect instance when running on iOS 26+, kept so the
+    /// highlight tint can be adjusted. Nil on the blur fallback.
+    private let glassEffect: NSObject?
     private let iconView = UIImageView()
     private(set) var highlighted = false
 
     init(action: LBQuickAction, symbol: String, label: String) {
         self.action = action
-        super.init(frame: CGRect(x: 0, y: 0, width: 46, height: 46))
+        // UIGlassEffect is iOS 26+ and absent from older SDKs, so resolve
+        // it by name at runtime instead of referencing the type directly.
+        var glass: NSObject? = nil
+        if #available(iOS 26.0, *),
+           let cls = NSClassFromString("UIGlassEffect") as? NSObject.Type {
+            let effect = cls.init()
+            if effect.responds(to: NSSelectorFromString("setIsInteractive:")) {
+                effect.setValue(true, forKey: "isInteractive")
+            }
+            glass = effect
+        }
+        glassEffect = glass
+        effectView = UIVisualEffectView(effect: (glass as? UIVisualEffect)
+                                        ?? UIBlurEffect(style: .systemMaterial))
+        super.init(frame: CGRect(x: 0, y: 0,
+                                 width: Self.diameter, height: Self.diameter))
         isUserInteractionEnabled = false
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.30
-        layer.shadowRadius = 10
-        layer.shadowOffset = CGSize(width: 0, height: 4)
-        blur.frame = bounds
-        blur.clipsToBounds = true
-        blur.layer.cornerRadius = 23
-        blur.layer.cornerCurve = .circular
-        blur.layer.borderWidth = 1
-        addSubview(blur)
+        layer.shadowOpacity = 0.25
+        layer.shadowRadius = 8
+        layer.shadowOffset = CGSize(width: 0, height: 3)
+        effectView.frame = bounds
+        effectView.clipsToBounds = true
+        effectView.layer.cornerRadius = Self.diameter / 2.0
+        effectView.layer.cornerCurve = .circular
+        if glass == nil {
+            // Liquid Glass draws its own edge highlight; the blur
+            // fallback needs a hairline to read as a button.
+            effectView.layer.borderWidth = 1
+        }
+        addSubview(effectView)
         iconView.image = UIImage(systemName: symbol,
-                                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold))
+                                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold))
         iconView.contentMode = .center
         iconView.frame = bounds
         addSubview(iconView)
@@ -1069,10 +1095,17 @@ private final class LBQuickActionView: UIView {
 
     private func applyStyle() {
         let accent = UIColor(red: 0.96, green: 0.55, blue: 0.16, alpha: 1.0)
-        blur.contentView.backgroundColor = highlighted ? accent : UIColor.clear
-        blur.layer.borderColor = (highlighted
-            ? UIColor.white.withAlphaComponent(0.85)
-            : UIColor.white.withAlphaComponent(0.45)).cgColor
+        if let glass = glassEffect {
+            if glass.responds(to: NSSelectorFromString("setTintColor:")) {
+                glass.setValue(highlighted ? accent.withAlphaComponent(0.55) : nil,
+                               forKey: "tintColor")
+            }
+        } else {
+            effectView.contentView.backgroundColor = highlighted ? accent : UIColor.clear
+            effectView.layer.borderColor = (highlighted
+                ? UIColor.white.withAlphaComponent(0.85)
+                : UIColor.white.withAlphaComponent(0.45)).cgColor
+        }
         iconView.tintColor = highlighted ? .white : .label
     }
 }
@@ -1085,7 +1118,6 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     var onTap: (() -> Void)?
     var onMoved: ((CGPoint) -> Void)?
     var quickControlsEnabled: (() -> Bool)?
-    var isPlayingProvider: (() -> Bool)?
     var onQuickButtonsShown: (() -> Void)?
     var onQuickAction: ((LBQuickAction) -> Void)?
 
@@ -1093,6 +1125,12 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     private var dragStartCenter: CGPoint = .zero
     private var dragMaxDistance: CGFloat = 0
     private var quickViews: [LBQuickActionView] = []
+    /// Buttons fade out once the disc is dragged far from its start
+    /// (the user is repositioning, not aiming at a button) and fade
+    /// back in when dragged near again. Hysteresis avoids flicker.
+    private var quickButtonsVisible = false
+    private static let quickHideDistance: CGFloat = 150.0
+    private static let quickShowDistance: CGFloat = 130.0
     private var hoveredQuickView: LBQuickActionView?
     private var quickGeneration = 0
     private let quickHaptic = UISelectionFeedbackGenerator()
@@ -1493,6 +1531,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
             c.x = max(margin + half, min(parent.bounds.width - margin - half, c.x))
             c.y = max(half + 24.0, min(parent.bounds.height - half - 20.0, c.y))
             center = c
+            updateQuickVisibility()
             updateQuickHover()
         case .ended:
             if dragMaxDistance > 6.0 {
@@ -1539,22 +1578,22 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         hideQuickButtons(animated: false)
         let anchor = dragStartCenter
         let inward: CGFloat = anchor.x > parent.bounds.width / 2.0 ? -1.0 : 1.0
-        let distance: CGFloat = 74.0
-        let playing = isPlayingProvider?() ?? false
+        let distance: CGFloat = 68.0
+        // Double-triangle glyphs like ⏪ ⏯ ⏩.
         let specs: [(LBQuickAction, String, String, CGPoint)] = [
-            (.next, "forward.end.fill", "下一曲",
+            (.next, "forward.fill", "下一曲",
              CGPoint(x: anchor.x, y: anchor.y - distance)),
-            (.previous, "backward.end.fill", "上一曲",
+            (.previous, "backward.fill", "上一曲",
              CGPoint(x: anchor.x, y: anchor.y + distance)),
-            (.togglePlayPause, playing ? "pause.fill" : "play.fill",
-             playing ? "暂停" : "播放",
+            (.togglePlayPause, "playpause.fill", "播放/暂停",
              CGPoint(x: anchor.x + inward * distance, y: anchor.y)),
         ]
         let insets = parent.safeAreaInsets
-        let minX = insets.left + 31.0
-        let maxX = parent.bounds.width - insets.right - 31.0
-        let minY = insets.top + 31.0
-        let maxY = parent.bounds.height - insets.bottom - 31.0
+        let edge = LBQuickActionView.diameter / 2.0 + 8.0
+        let minX = insets.left + edge
+        let maxX = parent.bounds.width - insets.right - edge
+        let minY = insets.top + edge
+        let maxY = parent.bounds.height - insets.bottom - edge
         var dy: CGFloat = 0
         let topY = anchor.y - distance
         let bottomY = anchor.y + distance
@@ -1574,6 +1613,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
             quickViews.append(view)
         }
         hoveredQuickView = nil
+        quickButtonsVisible = true
         UIView.animate(withDuration: 0.18, delay: 0,
                        options: [.curveEaseOut, .beginFromCurrentState]) {
             for view in self.quickViews {
@@ -1584,7 +1624,33 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         onQuickButtonsShown?()
     }
 
+    /// Fade the buttons out when the disc is dragged far from where the
+    /// drag started (repositioning, not aiming), back in when it
+    /// returns near the start. While hidden they take no hover, so
+    /// releasing out there just drops the disc normally.
+    private func updateQuickVisibility() {
+        guard !quickViews.isEmpty else { return }
+        let d = hypot(center.x - dragStartCenter.x,
+                      center.y - dragStartCenter.y)
+        if quickButtonsVisible, d > Self.quickHideDistance {
+            quickButtonsVisible = false
+            hoveredQuickView?.setHighlighted(false)
+            hoveredQuickView = nil
+            UIView.animate(withDuration: 0.18, delay: 0,
+                           options: [.curveEaseIn, .beginFromCurrentState]) {
+                for view in self.quickViews { view.alpha = 0 }
+            }
+        } else if !quickButtonsVisible, d < Self.quickShowDistance {
+            quickButtonsVisible = true
+            UIView.animate(withDuration: 0.18, delay: 0,
+                           options: [.curveEaseOut, .beginFromCurrentState]) {
+                for view in self.quickViews { view.alpha = 1 }
+            }
+        }
+    }
+
     private func hideQuickButtons(animated: Bool = true) {
+        quickButtonsVisible = false
         guard !quickViews.isEmpty else { hoveredQuickView = nil; return }
         let views = quickViews
         quickViews = []
@@ -1604,10 +1670,12 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         }
     }
 
-    /// Highlight the button whose hit radius (button radius + 10pt
-    /// tolerance) contains the disc center; one haptic tick on entry.
+    /// Highlight the button whose hit radius (button radius + 12pt
+    /// tolerance, so the smaller buttons keep the same feel) contains
+    /// the disc center; one haptic tick on entry. No hover while the
+    /// buttons are faded out from dragging far away.
     private func updateQuickHover() {
-        guard !quickViews.isEmpty else { return }
+        guard quickButtonsVisible, !quickViews.isEmpty else { return }
         var nearest: LBQuickActionView?
         var nearestDistance = CGFloat.greatestFiniteMagnitude
         for view in quickViews {
@@ -1617,7 +1685,7 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
                 nearest = view
             }
         }
-        let target = nearestDistance <= 33.0 ? nearest : nil
+        let target = nearestDistance <= LBQuickActionView.diameter / 2.0 + 12.0 ? nearest : nil
         guard target !== hoveredQuickView else { return }
         hoveredQuickView?.setHighlighted(false)
         hoveredQuickView = target
@@ -2287,7 +2355,6 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         btn.onTap = { [weak self] in self?.openSettings() }
         btn.onMoved = { [weak self] c in self?.floatingButtonMoved(to: c) }
         btn.quickControlsEnabled = { [weak self] in self?.dragQuickControlsEnabled ?? false }
-        btn.isPlayingProvider = { [weak self] in self?.isCurrentlyPlaying ?? false }
         btn.onQuickButtonsShown = { [weak self] in
             guard let self = self else { return }
             LBPlayerControl.resolve { [weak self] msg in self?.appendLog(msg) }
