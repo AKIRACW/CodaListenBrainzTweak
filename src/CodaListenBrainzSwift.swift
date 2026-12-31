@@ -438,14 +438,6 @@ struct CodaLBRootView: View {
             .disabled(model.validating)
 
             if !model.token.isEmpty || !model.userName.isEmpty {
-                Button {
-                    exportFile = LBManager.makeLogExportFile().map { LBExportFile(url: $0) }
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
-                }
-                .disabled(text.isEmpty)
-                .accessibilityLabel("导出日志")
-
                 Button(role: .destructive) {
                     model.clearAccount()
                 } label: {
@@ -673,6 +665,14 @@ private struct CodaLBLogsView: View {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                 }
                 .disabled(text.isEmpty)
+
+                Button {
+                    exportFile = LBManager.makeLogExportFile().map { LBExportFile(url: $0) }
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .disabled(text.isEmpty)
+                .accessibilityLabel("导出日志")
 
                 Button(role: .destructive) {
                     LBManager.clearLogs()
