@@ -34,3 +34,13 @@ _LBSWCallBool:            // x0 = fn, x1 = self, x2 = Bool arg
     blr x16
     ldp x20, x30, [sp], #16
     ret
+.globl _LBSWGetBool
+.private_extern _LBSWGetBool
+_LBSWGetBool:            // x0 = fn, x1 = self; returns Bool in x0
+    stp x20, x30, [sp, #-16]!
+    mov x16, x0
+    mov x20, x1
+    mov x0, #0
+    blr x16
+    ldp x20, x30, [sp], #16
+    ret

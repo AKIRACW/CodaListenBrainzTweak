@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.3.1" // liquid-glass quick buttons, drag-away hide
+let kLBVersion = "2.3.2" // now-playing slide-hide, official logo, english entries
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -774,6 +774,8 @@ enum LBQuickAction {
 private func lbSWCallVoid(_ fn: UInt, _ selfPtr: UnsafeMutableRawPointer)
 @_silgen_name("LBSWCallBool")
 private func lbSWCallBool(_ fn: UInt, _ selfPtr: UnsafeMutableRawPointer, _ arg: Int)
+@_silgen_name("LBSWGetBool")
+private func lbSWGetBool(_ fn: UInt, _ selfPtr: UnsafeMutableRawPointer) -> Int
 @_silgen_name("_dyld_image_count")
 private func lbDyldImageCount() -> UInt32
 @_silgen_name("_dyld_get_image_name")
@@ -792,12 +794,15 @@ private enum LBPlayerControl {
     private static var previousAddr: UInt = 0
     private static var nextAddr: UInt = 0
     private static var metadataAddr: UInt = 0
+    private static var showNowPlayingAddr: UInt = 0
+    private static var showNowPlayingLogged = false
     private static var imageDesc = "?"
 
     private static let sharedSymbol = "_$s8CodaCore13PlayerServiceC6sharedACvpZ"
     private static let toggleSymbol = "_$s8CodaCore13PlayerServiceC15togglePlayPauseyyF"
     private static let previousSymbol = "_$s8CodaCore13PlayerServiceC8previousyyF"
     private static let metadataSymbol = "_$s8CodaCore13PlayerServiceCMa"
+    private static let showNowPlayingSymbol = "_$s8CodaCore13PlayerServiceC14showNowPlayingSbvg"
     private static let nextPrefix = "_$s8CodaCore13PlayerServiceC"
     private static let nextSuffix = "13userInitiatedySb_tF"
 
@@ -909,7 +914,7 @@ private enum LBPlayerControl {
     private static func lookupSymbols(in image: ImageInfo) -> [String: UInt] {
         guard let symbols = image.pointer(forFileOffset: image.symoff),
               let strings = image.pointer(forFileOffset: image.stroff) else { return [:] }
-        let exact: Set<String> = [sharedSymbol, toggleSymbol, previousSymbol, metadataSymbol]
+        let exact: Set<String> = [sharedSymbol, toggleSymbol, previousSymbol, metadataSymbol, showNowPlayingSymbol]
         var found: [String: UInt] = [:]
         let strBase = strings.assumingMemoryBound(to: UInt8.self)
         for i in 0..<image.nsyms {
@@ -961,6 +966,13 @@ private enum LBPlayerControl {
         let previous = found[previousSymbol] ?? 0
         let next = found["next"] ?? 0
         let metadata = found[metadataSymbol] ?? 0
+        let showNP = found[showNowPlayingSymbol] ?? 0
+        // Keep individually segment-validated addresses: the
+        // showNowPlaying getter (disc slide-hide) and the quick
+        // controls degrade independently of each other.
+        if storage != 0, image.isInData(storage) { storageAddr = storage }
+        if metadata != 0, image.isInText(metadata) { metadataAddr = metadata }
+        if showNP != 0, image.isInText(showNP) { showNowPlayingAddr = showNP }
         if storage == 0 { failReason = "no-shared" }
         else if toggle == 0 { failReason = "no-toggle" }
         else if previous == 0 { failReason = "no-previous" }
@@ -973,11 +985,9 @@ private enum LBPlayerControl {
             log("播放控制符号解析失败（\(failReason)，镜像 \(imageDesc)）：快捷按钮松开将不触发")
             return false
         }
-        storageAddr = storage
         toggleAddr = toggle
         previousAddr = previous
         nextAddr = next
-        metadataAddr = metadata
         available = true
         log("播放控制符号解析成功（镜像 \(imageDesc)）：上一曲/下一曲/播放暂停可用")
         return true
@@ -986,7 +996,7 @@ private enum LBPlayerControl {
     /// The shared PlayerService instance, verified against its type
     /// metadata. Returns nil (never a guessed pointer) on any mismatch.
     private static func verifiedInstance() -> UnsafeMutableRawPointer? {
-        guard available, storageAddr != 0, metadataAddr != 0,
+        guard storageAddr != 0, metadataAddr != 0,
               let storagePtr = UnsafeRawPointer(bitPattern: storageAddr) else { return nil }
         let raw = storagePtr.load(as: UnsafeMutableRawPointer?.self)
         guard let instance = raw else { return nil }
@@ -1020,6 +1030,29 @@ private enum LBPlayerControl {
             lbSWCallBool(nextAddr, instance, 1) // userInitiated: true
         }
         log("快捷控制已触发：\(action.logName)")
+    }
+
+    /// Coda's Now Playing page visibility (PlayerService.showNowPlaying).
+    /// nil when the symbol/instance cannot be resolved or verified --
+    /// callers must then leave the disc alone rather than guess-hide it.
+    static func showNowPlaying(log: (String) -> Void) -> Bool? {
+        dispatchPrecondition(condition: .onQueue(.main))
+        _ = resolve(log: log)
+        guard showNowPlayingAddr != 0 else {
+            if !showNowPlayingLogged {
+                showNowPlayingLogged = true
+                log("showNowPlaying 符号不可用（\(failReason.isEmpty ? "no-showNowPlaying" : failReason)）：进入正在播放页不隐藏唱片")
+            }
+            return nil
+        }
+        guard let instance = verifiedInstance() else {
+            if !showNowPlayingLogged {
+                showNowPlayingLogged = true
+                log("showNowPlaying 读取失败：PlayerService 实例校验未通过，不隐藏唱片")
+            }
+            return nil
+        }
+        return lbSWGetBool(showNowPlayingAddr, instance) != 0
     }
 }
 
@@ -1493,6 +1526,23 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         disableSubviewInteraction()
     }
 
+    var isDragging: Bool { dragMaxDistance > 6.0 }
+
+    /// The Now Playing page opened mid-drag: drop the quick buttons and
+    /// cancel the pan so the disc can slide off cleanly. Returns the
+    /// pre-drag center (the disc's rest position).
+    @discardableResult
+    func cancelDragForSlideHide() -> CGPoint {
+        hideQuickButtons()
+        if pan.state == .began || pan.state == .changed {
+            pan.isEnabled = false
+            pan.isEnabled = true
+        }
+        suppressTapUntil = Date().timeIntervalSince1970 + 0.6
+        dragMaxDistance = 0
+        return dragStartCenter
+    }
+
     @objc private func handleTap() {
         if Date().timeIntervalSince1970 < suppressTapUntil { return }
         onTap?()
@@ -1767,6 +1817,13 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
     /// disc label instead of misleadingly keeping the old cover.
     private var floatingCoverStaleSince: Double = 0
     private var settingsHost: UIViewController?
+    /// Disc slide-hide while Coda's Now Playing page is open. The rest
+    /// center is where the disc returns to; position memory is never
+    /// touched by sliding.
+    private var nowPlayingPageOpen = false
+    private var discSlideHidden = false
+    private var discSlideAnimating = false
+    private var discRestCenter: CGPoint?
     private var lastError: String?
     private var timer: Timer?
     private let session: URLSession
@@ -2229,8 +2286,17 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         }
         guard let win = overlayWindow else { return }
         let showButton = showFloatingButton
-        win.button?.isHidden = !showButton
-        win.isHidden = (!showButton || settingsOpen)
+        // Opening our settings page does NOT hide the disc; only the
+        // show-floating switch hides the window, and the Now Playing
+        // slide-hide hides the button itself.
+        win.isHidden = !showButton
+        if !showButton {
+            win.button?.isHidden = true
+        } else if !discSlideHidden {
+            win.button?.isHidden = false
+        } else if !discSlideAnimating {
+            win.button?.isHidden = true
+        }
     }
 
     // MARK: Lifecycle
@@ -2297,6 +2363,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             }
         }
         updateFloatingButtonVisibility()
+        if UIApplication.shared.applicationState != .background {
+            updateNowPlayingSlideHide()
+        }
         clampFloatingPillIfNeeded()
         if UIApplication.shared.applicationState != .background {
             ensureThreeFingerGesture()
@@ -2389,6 +2458,8 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
     }
 
     private func clampFloatingPillIfNeeded() {
+        // Never fight the slide-out/in animation or the off-screen rest.
+        guard !discSlideHidden, !discSlideAnimating else { return }
         guard let win = overlayWindow, let btn = win.button else { return }
         if let scene = activeWindowScene {
             let sceneBounds = scene.coordinateSpace.bounds
@@ -2417,6 +2488,82 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         let d = UserDefaults.standard
         d.set(Double(clamped.x), forKey: kLBPillCenterXKey)
         d.set(Double(clamped.y), forKey: kLBPillCenterYKey)
+    }
+
+    // MARK: Now Playing slide-hide
+
+    /// Poll PlayerService.showNowPlaying on the foreground tick. On
+    /// entering Coda's Now Playing page the disc slides off the nearest
+    /// screen edge; on leaving it slides back to its rest position.
+    /// Unresolvable symbol => nil => leave the disc exactly as is.
+    private func updateNowPlayingSlideHide() {
+        guard let open = LBPlayerControl.showNowPlaying(log: { [weak self] msg in
+            self?.appendLog(msg)
+        }) else { return }
+        if open != nowPlayingPageOpen {
+            nowPlayingPageOpen = open
+            appendLog("showNowPlaying = \(open ? "true（进入正在播放页，唱片滑出隐藏）" : "false（退出正在播放页，唱片滑回）")")
+        }
+        if open, !discSlideHidden {
+            slideDiscOut()
+        } else if !open, discSlideHidden {
+            slideDiscIn()
+        }
+    }
+
+    private func slideDiscOut() {
+        guard let win = overlayWindow, let btn = win.button else { return }
+        discSlideHidden = true
+        let rest = btn.isDragging ? btn.cancelDragForSlideHide() : btn.center
+        discRestCenter = rest
+        btn.center = rest
+        guard showFloatingButton else {
+            btn.isHidden = true
+            return
+        }
+        btn.isHidden = false
+        let width = win.bounds.width
+        let offX = rest.x < width / 2.0
+            ? -(LBFloatingButton.diameter / 2.0 + 16.0)
+            : width + LBFloatingButton.diameter / 2.0 + 16.0
+        discSlideAnimating = true
+        UIView.animate(withDuration: 0.35, delay: 0,
+                       options: [.curveEaseIn, .beginFromCurrentState]) {
+            btn.center = CGPoint(x: offX, y: rest.y)
+        } completion: { [weak self] _ in
+            guard let self = self else { return }
+            self.discSlideAnimating = false
+            if self.discSlideHidden { btn.isHidden = true }
+        }
+    }
+
+    private func slideDiscIn() {
+        guard let win = overlayWindow, let btn = win.button else {
+            discSlideHidden = false
+            return
+        }
+        discSlideHidden = false
+        let rest = clampedPillCenter(discRestCenter ?? btn.center, inBounds: win.bounds)
+        discRestCenter = nil
+        guard showFloatingButton else {
+            btn.center = rest
+            btn.isHidden = true
+            return
+        }
+        let width = win.bounds.width
+        let offX = rest.x < width / 2.0
+            ? -(LBFloatingButton.diameter / 2.0 + 16.0)
+            : width + LBFloatingButton.diameter / 2.0 + 16.0
+        btn.layer.removeAllAnimations()
+        btn.center = CGPoint(x: offX, y: rest.y)
+        btn.isHidden = false
+        discSlideAnimating = true
+        UIView.animate(withDuration: 0.35, delay: 0,
+                       options: [.curveEaseOut, .beginFromCurrentState]) {
+            btn.center = rest
+        } completion: { [weak self] _ in
+            self?.discSlideAnimating = false
+        }
     }
 
     private func topPresentingViewController() -> UIViewController? {

@@ -193,6 +193,32 @@ func lbLoadFloatingCover(track: String, artist: String, album: String,
 
 // MARK: - ListenBrainz mark
 
+/// Official ListenBrainz logo (listenbrainz.org favicon-256.png,
+/// downscaled to 120px and palette-quantized, embedded as base64
+/// because the dylib ships without a resource bundle). Used only to
+/// identify the ListenBrainz service in the account row.
+private enum LBLogoImage {
+    static let image: UIImage? = {
+        let chunks: [String] = [
+        "iVBORw0KGgoAAAANSUhEUgAAAHgAAAB4CAMAAAAOusbgAAAA/1BMVEUAAADrdDs1MHA3LXE0L2/mczgAAH9/fwDnbTb/VVVVVVX/",
+        "fwA5OXTpcjr/AAA0Lm01MHHtdTvtdDvudTsAAP81MHLpcjo1MXLrczv/qlX//wA1L3A0MHAAAFU0Lm42MHBVAFW/fz81L3A0MHDb",
+        "bS3Wdjk/H19VVap/AH+qVVX/f38AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABHAb4L",
+        "AAAAQHRSTlMA/f4V7hUCAhYDAwINLQEv126pywG1TW2QAwGSkwNOKwMEYFcPDQgDAgMCAAAAAAAAAAAAAAAAAAAAAAAAAAAA+tlE",
+        "IgAAAghJREFUeNrt29tygjAQBuBNFDxgkSpWRau21Z7e/wG7gFVrKCQxYafTzYW337CZP17kDwAvzRWG+W/vs213iDRABDDIWma3",
+        "6xFAsLhDujV2l8JoLWUHYSEWB4jbodNHgJdEym4JC3GPI+/5d3HA4xmyZ1hMHwCeYu+bO1rJYp1hISaetzp8h9d5bl7DOO8+RJEv",
+        "9+24ueoXH+e9zHxFaHZiFdjXvDFCnbW8XAqM0dq7jlYeoefk4nOr4TJakYcIySbYabRwc8c/p1wDu9tq/BfqnCKkA+O8A8hunXeK",
+        "U94kFWwd7CBa1xHShG+d9+58PprCGK3ANlppqEbIAMatjq3+tSojZASLKc57GTuJkBlcbvXSRYRMYZz3Xv8oq4mQOVweZZnulGeN",
+        "rDasG61hbYSs4CJaDXSI/0LzRONzzWDc6o/ardadsjlcRGsQ/87qTdkCrt3q5gjdAuO8D9UfvEkMWBsYo6UeZHhkdE1YK1iIAHoq",
+        "LM2WFdxnmGGGGWaYYYYZZphhhhlmmGGGGWaYYYYZZphhhhn+dzDN9Q/ZhRfhFR/hpSbVNS7hxTXdVT1hOYGwjkFXQCGs3BCWjAhr",
+        "VXRFMsLqHGFZkK4eSVgINazATty2y41Kv2779EQ1Z8JiN2GVnbC8T/dcgfCBBuGTFOURTtDWI5zvaK3af3Z0pCkeWgHd07K/u74A",
+        "/EJUyUGAGqoAAAAASUVORK5CYII="
+        ]
+        guard let data = Data(base64Encoded: chunks.joined()) else { return nil }
+        return UIImage(data: data, scale: 3.0)
+    }()
+}
+
 private struct ListenBrainzMarkView: View {
     var body: some View {
         Canvas { context, size in
@@ -394,14 +420,21 @@ struct CodaLBRootView: View {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(LBTheme.logoTile)
+                        .fill(Color.white)
                         .frame(width: 40, height: 40)
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .stroke(Color.primary.opacity(0.10), lineWidth: 0.8)
                         )
-                    ListenBrainzMarkView()
-                        .frame(width: 20, height: 22)
+                    if let logo = LBLogoImage.image {
+                        Image(uiImage: logo)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 28, height: 28)
+                    } else {
+                        ListenBrainzMarkView()
+                            .frame(width: 20, height: 22)
+                    }
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(model.userName.isEmpty ? "未配置账号" : model.userName)
@@ -473,31 +506,31 @@ struct CodaLBRootView: View {
     }
 
     private var dataSection: some View {
-        Section("收听数据") {
-            dataEntry(title: "收听记录", english: "Listens", icon: "list.bullet.rectangle",
+        Section("ListenBrainz") {
+            dataEntry(english: "Listens", icon: "list.bullet.rectangle",
                       detail: "最近收听与正在播放，可标记 Love / Hate") {
                 CodaLBListensView()
             }
-            dataEntry(title: "收听洞察", english: "Stats", icon: "chart.bar.xaxis",
+            dataEntry(english: "Stats", icon: "chart.bar.xaxis",
                       detail: "收听统计、排行、封面与趋势") {
                 CodaLBStatsView()
             }
-            dataEntry(title: "品味", english: "Taste", icon: "heart.text.square",
+            dataEntry(english: "Taste", icon: "heart.text.square",
                       detail: "标记为 Loved / Hated 的歌曲") {
                 CodaLBTasteView()
             }
-            dataEntry(title: "歌单", english: "Playlists", icon: "music.note.list",
+            dataEntry(english: "Playlists", icon: "music.note.list",
                       detail: "我的歌单与曲目") {
                 CodaLBPlaylistsView(createdFor: false)
             }
-            dataEntry(title: "为你制作", english: "Created for You", icon: "sparkles",
+            dataEntry(english: "Created for You", icon: "sparkles",
                       detail: "ListenBrainz 为你生成的歌单") {
                 CodaLBPlaylistsView(createdFor: true)
             }
         }
     }
 
-    private func dataEntry<Destination: View>(title: String, english: String, icon: String,
+    private func dataEntry<Destination: View>(english: String, icon: String,
                                               detail: String,
                                               @ViewBuilder destination: () -> Destination) -> some View {
         NavigationLink {
@@ -517,7 +550,7 @@ struct CodaLBRootView: View {
                         .foregroundStyle(LBTheme.entryIcon)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(title) \(english)")
+                    Text(english)
                         .font(.body.weight(.semibold))
                     Text(detail)
                         .font(.caption)
