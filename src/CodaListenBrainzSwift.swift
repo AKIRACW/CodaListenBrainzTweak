@@ -231,6 +231,7 @@ private final class CodaLBSettingsModel: ObservableObject {
     @Published var playingNowEnabled: Bool = true
     @Published var logEnabled: Bool = true
     @Published var showFloatingButton: Bool = true
+    @Published var dragQuickControls: Bool = true
     @Published var floatingMaterial: String = kLBFloatingMaterialVinyl
     @Published var thresholdPercent: Double = 50
     @Published var statusText: String = ""
@@ -252,6 +253,7 @@ private final class CodaLBSettingsModel: ObservableObject {
         playingNowEnabled = m.playingNowEnabled
         logEnabled = m.logEnabled
         showFloatingButton = m.showFloatingButton
+        dragQuickControls = m.dragQuickControlsEnabled
         floatingMaterial = m.floatingMaterial
         thresholdPercent = min(100.0, max(1.0, m.thresholdPercent))
         statusText = m.statusText
@@ -297,6 +299,12 @@ private final class CodaLBSettingsModel: ObservableObject {
         let m = LBManager
         m.showFloatingButton = value
         showFloatingButton = value
+    }
+
+    func setDragQuickControls(_ value: Bool) {
+        let m = LBManager
+        m.dragQuickControlsEnabled = value
+        dragQuickControls = value
     }
 
     func setFloatingMaterial(_ value: String) {
@@ -558,6 +566,10 @@ struct CodaLBRootView: View {
                 get: { model.showFloatingButton },
                 set: { model.setShowFloatingButton($0) }
             ))
+            Toggle("拖动快捷控制", isOn: Binding(
+                get: { model.dragQuickControls },
+                set: { model.setDragQuickControls($0) }
+            ))
             Picker("外圈材质", selection: Binding(
                 get: { model.floatingMaterial },
                 set: { model.setFloatingMaterial($0) }
@@ -569,7 +581,7 @@ struct CodaLBRootView: View {
         } header: {
             Text("悬浮球")
         } footer: {
-            Text("悬浮控件就是一张旋转的唱片，中心唱片标显示当前专辑封面并随盘面一起旋转。黑胶唱片：黑色盘面、细沟槽与斜向光泽；透明玻璃唱片：半透明彩胶盘面，颜色取自当前封面主色，能透出下层界面。音乐播放时匀速旋转，暂停时停转。关闭悬浮球后，仍可在 Coda 前台任意位置三指长按约 0.8 秒打开本设置。")
+            Text("悬浮控件就是一张旋转的唱片，中心唱片标显示当前专辑封面并随盘面一起旋转。黑胶唱片：黑色盘面、细沟槽与斜向光泽；透明玻璃唱片：半透明彩胶盘面，颜色取自当前封面主色，能透出下层界面。音乐播放时匀速旋转，暂停时停转。拖动唱片时周围会出现上一曲 / 下一曲 / 播放暂停三个快捷按钮，把唱片拖到按钮上松开即可触发，唱片会回到原位；不拖到按钮上松开则照常吸边。关闭悬浮球后，仍可在 Coda 前台任意位置三指长按约 0.8 秒打开本设置。")
         }
     }
 

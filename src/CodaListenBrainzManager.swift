@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.2.9" // rate-0 progress confirmation + log export
+let kLBVersion = "2.3.0" // drag quick playback controls
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -27,6 +27,7 @@ private let kLBPlayingNowKey = "CodaLBPlayingNowEnabled"
 private let kLBThresholdKey = "CodaLBThresholdPercent"
 private let kLBLogEnabledKey = "CodaLBLogEnabled"
 private let kLBShowFloatingButtonKey = "CodaLBShowFloatingButton"
+private let kLBDragQuickControlsKey = "CodaLBDragQuickControls"
 let kLBFloatingMaterialKey = "CodaLBFloatingMaterial"
 let kLBFloatingMaterialVinyl = "vinyl"
 let kLBFloatingMaterialFrosted = "frosted"
@@ -736,6 +737,346 @@ private final class LBDiscHighlightView: UIView {
     }
 }
 
+// MARK: - Playback quick control (Coda PlayerService via symbol lookup)
+//
+// The drag quick buttons drive Coda's own player. CodaCore.PlayerService
+// is not linked or exported, so its shared-instance storage and methods
+// are resolved at runtime from the main executable's Mach-O symbol table
+// (LC_SYMTAB in __LINKEDIT). Mangled Swift names are stable across
+// builds; advanceToNext is file-private and carries a per-file hash, so
+// it is matched by shape (prefix + "advanceToNext" + userInitiated
+// suffix, closures excluded). Every resolved address is validated
+// against its segment (methods/metadata in __TEXT, shared storage in
+// __DATA/__DATA_CONST) and the singleton's type metadata is checked
+// against the PlayerService metadata accessor before any call. There is
+// deliberately NO hard-coded address fallback: if resolution or
+// validation fails, the buttons still show but releasing on one only
+// logs that control is unavailable -- never a guessed jump.
+//
+// Swift methods take self in x20, not x0, so calls go through the
+// LBSWCallVoid/LBSWCallBool assembly trampolines (CodaLBInit.s).
+
+enum LBQuickAction {
+    case previous
+    case next
+    case togglePlayPause
+
+    var logName: String {
+        switch self {
+        case .previous: return "上一曲"
+        case .next: return "下一曲"
+        case .togglePlayPause: return "播放/暂停"
+        }
+    }
+}
+
+@_silgen_name("LBSWCallVoid")
+private func lbSWCallVoid(_ fn: UInt, _ selfPtr: UnsafeMutableRawPointer)
+@_silgen_name("LBSWCallBool")
+private func lbSWCallBool(_ fn: UInt, _ selfPtr: UnsafeMutableRawPointer, _ arg: Int)
+@_silgen_name("_dyld_image_count")
+private func lbDyldImageCount() -> UInt32
+@_silgen_name("_dyld_get_image_name")
+private func lbDyldImageName(_ index: UInt32) -> UnsafePointer<CChar>?
+@_silgen_name("_dyld_get_image_header")
+private func lbDyldImageHeader(_ index: UInt32) -> UnsafeRawPointer?
+@_silgen_name("_dyld_get_image_vmaddr_slide")
+private func lbDyldImageSlide(_ index: UInt32) -> Int
+
+private enum LBPlayerControl {
+    private static var resolved = false
+    private static var available = false
+    private static var failReason = ""
+    private static var storageAddr: UInt = 0
+    private static var toggleAddr: UInt = 0
+    private static var previousAddr: UInt = 0
+    private static var nextAddr: UInt = 0
+    private static var metadataAddr: UInt = 0
+    private static var imageDesc = "?"
+
+    private static let sharedSymbol = "_$s8CodaCore13PlayerServiceC6sharedACvpZ"
+    private static let toggleSymbol = "_$s8CodaCore13PlayerServiceC15togglePlayPauseyyF"
+    private static let previousSymbol = "_$s8CodaCore13PlayerServiceC8previousyyF"
+    private static let metadataSymbol = "_$s8CodaCore13PlayerServiceCMa"
+    private static let nextPrefix = "_$s8CodaCore13PlayerServiceC"
+    private static let nextSuffix = "13userInitiatedySb_tF"
+
+    // Little-endian field readers (arm64 Mach-O), byte-wise so alignment
+    // of the mapped tables never matters.
+    private static func u32(_ p: UnsafeRawPointer, _ off: Int) -> UInt32 {
+        let b = p.advanced(by: off).assumingMemoryBound(to: UInt8.self)
+        return UInt32(b[0]) | UInt32(b[1]) << 8 | UInt32(b[2]) << 16 | UInt32(b[3]) << 24
+    }
+    private static func u64(_ p: UnsafeRawPointer, _ off: Int) -> UInt64 {
+        UInt64(u32(p, off)) | UInt64(u32(p, off + 4)) << 32
+    }
+
+    private struct Segment {
+        var name: String
+        var vmaddr: UInt64
+        var vmsize: UInt64
+        var fileoff: UInt64
+        var filesize: UInt64
+    }
+
+    private struct ImageInfo {
+        var header: UnsafeRawPointer
+        var slide: UInt64
+        var segments: [Segment]
+        var symoff: UInt32
+        var nsyms: UInt32
+        var stroff: UInt32
+        var strsize: UInt32
+
+        func pointer(forFileOffset off: UInt32) -> UnsafeRawPointer? {
+            for seg in segments where UInt64(off) >= seg.fileoff && UInt64(off) < seg.fileoff + seg.filesize {
+                let addr = seg.vmaddr + (UInt64(off) - seg.fileoff) + slide
+                return UnsafeRawPointer(bitPattern: UInt(addr))
+            }
+            return nil
+        }
+        func range(ofSegment name: String) -> (UInt, UInt)? {
+            for seg in segments where seg.name == name {
+                return (UInt(seg.vmaddr + slide), UInt(seg.vmaddr + seg.vmsize + slide))
+            }
+            return nil
+        }
+        func isInText(_ addr: UInt) -> Bool {
+            guard let r = range(ofSegment: "__TEXT") else { return false }
+            return addr >= r.0 && addr < r.1
+        }
+        func isInData(_ addr: UInt) -> Bool {
+            for name in ["__DATA", "__DATA_CONST"] {
+                if let r = range(ofSegment: name), addr >= r.0 && addr < r.1 { return true }
+            }
+            return false
+        }
+    }
+
+    /// The Coda executable image: normally image 0, but under container
+    /// loaders the guest app is a later image, so scan by path first.
+    private static func codaImageIndex() -> UInt32 {
+        let count = lbDyldImageCount()
+        for i in 0..<count {
+            guard let namePtr = lbDyldImageName(i) else { continue }
+            let path = String(cString: namePtr)
+            let base = (path as NSString).lastPathComponent
+            if base == "CodaIOS" || path.contains("CodaIOS.app") {
+                imageDesc = "\(base)#\(i)"
+                return i
+            }
+        }
+        if let namePtr = lbDyldImageName(0) {
+            imageDesc = "\((String(cString: namePtr) as NSString).lastPathComponent)#0(fb)"
+        }
+        return 0
+    }
+
+    private static func parseImage() -> ImageInfo? {
+        let index = codaImageIndex()
+        guard let header = lbDyldImageHeader(index) else { return nil }
+        guard u32(header, 0) == 0xFEED_FACF else { return nil } // MH_MAGIC_64
+        let ncmds = u32(header, 16)
+        guard ncmds > 0, ncmds < 512 else { return nil }
+        var segments: [Segment] = []
+        var symtab: (UInt32, UInt32, UInt32, UInt32)?
+        var cursor = header.advanced(by: 32) // sizeof(mach_header_64)
+        for _ in 0..<ncmds {
+            let cmd = u32(cursor, 0)
+            let cmdsize = u32(cursor, 4)
+            guard cmdsize >= 8, cmdsize < 1_000_000 else { return nil }
+            if cmd == 0x19 { // LC_SEGMENT_64
+                var nameBytes: [UInt8] = []
+                let namePtr = cursor.advanced(by: 8).assumingMemoryBound(to: UInt8.self)
+                for j in 0..<16 where namePtr[j] != 0 { nameBytes.append(namePtr[j]) }
+                segments.append(Segment(
+                    name: String(decoding: nameBytes, as: UTF8.self),
+                    vmaddr: u64(cursor, 24), vmsize: u64(cursor, 32),
+                    fileoff: u64(cursor, 40), filesize: u64(cursor, 48)))
+            } else if cmd == 0x2 { // LC_SYMTAB
+                symtab = (u32(cursor, 8), u32(cursor, 12), u32(cursor, 16), u32(cursor, 20))
+            }
+            cursor = cursor.advanced(by: Int(cmdsize))
+        }
+        guard let st = symtab, st.1 > 0, !segments.isEmpty else { return nil }
+        return ImageInfo(header: header,
+                         slide: UInt64(bitPattern: Int64(lbDyldImageSlide(index))),
+                         segments: segments,
+                         symoff: st.0, nsyms: st.1, stroff: st.2, strsize: st.3)
+    }
+
+    /// Walk the symbol table once, collecting every address we need.
+    private static func lookupSymbols(in image: ImageInfo) -> [String: UInt] {
+        guard let symbols = image.pointer(forFileOffset: image.symoff),
+              let strings = image.pointer(forFileOffset: image.stroff) else { return [:] }
+        let exact: Set<String> = [sharedSymbol, toggleSymbol, previousSymbol, metadataSymbol]
+        var found: [String: UInt] = [:]
+        let strBase = strings.assumingMemoryBound(to: UInt8.self)
+        for i in 0..<image.nsyms {
+            let nl = symbols.advanced(by: Int(i) * 16) // sizeof(nlist_64)
+            let strx = u32(nl, 0)
+            let sect = nl.advanced(by: 5).assumingMemoryBound(to: UInt8.self)[0]
+            let value = u64(nl, 8)
+            guard strx > 0, strx < image.strsize, sect != 0, value != 0 else { continue }
+            // Bounded C-string read from the string table.
+            var bytes: [UInt8] = []
+            var j = Int(strx)
+            while j < Int(image.strsize) {
+                let c = strBase[j]
+                if c == 0 { break }
+                bytes.append(c)
+                j += 1
+                if bytes.count > 512 { break }
+            }
+            guard bytes.count <= 512 else { continue }
+            let name = String(decoding: bytes, as: UTF8.self)
+            let addr = UInt(value + image.slide)
+            if exact.contains(name), found[name] == nil {
+                found[name] = addr
+            } else if found["next"] == nil,
+                      name.hasPrefix(nextPrefix),
+                      name.contains("advanceToNext"),
+                      name.hasSuffix(nextSuffix),
+                      !name.contains("acfU"), // closure, not the method
+                      image.isInText(addr) {
+                found["next"] = addr
+            }
+            if found.count == exact.count + 1 { break }
+        }
+        return found
+    }
+
+    @discardableResult
+    static func resolve(log: (String) -> Void) -> Bool {
+        if resolved { return available }
+        resolved = true
+        guard let image = parseImage() else {
+            failReason = "no-symtab"
+            log("播放控制符号解析失败（\(failReason)，镜像 \(imageDesc)）：快捷按钮松开将不触发")
+            return false
+        }
+        let found = lookupSymbols(in: image)
+        let storage = found[sharedSymbol] ?? 0
+        let toggle = found[toggleSymbol] ?? 0
+        let previous = found[previousSymbol] ?? 0
+        let next = found["next"] ?? 0
+        let metadata = found[metadataSymbol] ?? 0
+        if storage == 0 { failReason = "no-shared" }
+        else if toggle == 0 { failReason = "no-toggle" }
+        else if previous == 0 { failReason = "no-previous" }
+        else if next == 0 { failReason = "no-next" }
+        else if metadata == 0 { failReason = "no-metadata" }
+        else if !image.isInData(storage) || !image.isInText(toggle) ||
+                !image.isInText(previous) || !image.isInText(next) ||
+                !image.isInText(metadata) { failReason = "segment-check" }
+        guard failReason.isEmpty else {
+            log("播放控制符号解析失败（\(failReason)，镜像 \(imageDesc)）：快捷按钮松开将不触发")
+            return false
+        }
+        storageAddr = storage
+        toggleAddr = toggle
+        previousAddr = previous
+        nextAddr = next
+        metadataAddr = metadata
+        available = true
+        log("播放控制符号解析成功（镜像 \(imageDesc)）：上一曲/下一曲/播放暂停可用")
+        return true
+    }
+
+    /// The shared PlayerService instance, verified against its type
+    /// metadata. Returns nil (never a guessed pointer) on any mismatch.
+    private static func verifiedInstance() -> UnsafeMutableRawPointer? {
+        guard available, storageAddr != 0, metadataAddr != 0,
+              let storagePtr = UnsafeRawPointer(bitPattern: storageAddr) else { return nil }
+        let raw = storagePtr.load(as: UnsafeMutableRawPointer?.self)
+        guard let instance = raw else { return nil }
+        let p = UInt(bitPattern: instance)
+        guard p & 0xF == 0, p >= 0x1_0000_0000 else { return nil }
+        typealias MetadataAccessor = @convention(c) (Int) -> UnsafeMutableRawPointer?
+        let accessor = unsafeBitCast(metadataAddr, to: MetadataAccessor.self)
+        guard let expected = accessor(0) else { return nil }
+        let at0 = UnsafeRawPointer(instance).load(as: UnsafeMutableRawPointer?.self)
+        let at8 = UnsafeRawPointer(instance).advanced(by: 8).load(as: UnsafeMutableRawPointer?.self)
+        guard at0 == expected || at8 == expected else { return nil }
+        return instance
+    }
+
+    static func perform(_ action: LBQuickAction, log: (String) -> Void) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard resolve(log: log) else {
+            log("快捷控制「\(action.logName)」未触发：播放控制不可用（\(failReason)）")
+            return
+        }
+        guard let instance = verifiedInstance() else {
+            log("快捷控制「\(action.logName)」未触发：PlayerService 实例校验失败")
+            return
+        }
+        switch action {
+        case .previous:
+            lbSWCallVoid(previousAddr, instance)
+        case .togglePlayPause:
+            lbSWCallVoid(toggleAddr, instance)
+        case .next:
+            lbSWCallBool(nextAddr, instance, 1) // userInitiated: true
+        }
+        log("快捷控制已触发：\(action.logName)")
+    }
+}
+
+/// One circular glass quick-action button shown around the disc while
+/// dragging. Purely decorative hit target: the disc's pan gesture does
+/// the tracking, these views never receive touches themselves.
+private final class LBQuickActionView: UIView {
+    let action: LBQuickAction
+    private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+    private let iconView = UIImageView()
+    private(set) var highlighted = false
+
+    init(action: LBQuickAction, symbol: String, label: String) {
+        self.action = action
+        super.init(frame: CGRect(x: 0, y: 0, width: 46, height: 46))
+        isUserInteractionEnabled = false
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.30
+        layer.shadowRadius = 10
+        layer.shadowOffset = CGSize(width: 0, height: 4)
+        blur.frame = bounds
+        blur.clipsToBounds = true
+        blur.layer.cornerRadius = 23
+        blur.layer.cornerCurve = .circular
+        blur.layer.borderWidth = 1
+        addSubview(blur)
+        iconView.image = UIImage(systemName: symbol,
+                                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold))
+        iconView.contentMode = .center
+        iconView.frame = bounds
+        addSubview(iconView)
+        accessibilityLabel = label
+        applyStyle()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setHighlighted(_ value: Bool) {
+        guard value != highlighted else { return }
+        highlighted = value
+        UIView.animate(withDuration: 0.15, delay: 0,
+                       options: [.curveEaseOut, .beginFromCurrentState]) {
+            self.transform = value ? CGAffineTransform(scaleX: 1.15, y: 1.15) : .identity
+            self.applyStyle()
+        }
+    }
+
+    private func applyStyle() {
+        let accent = UIColor(red: 0.96, green: 0.55, blue: 0.16, alpha: 1.0)
+        blur.contentView.backgroundColor = highlighted ? accent : UIColor.clear
+        blur.layer.borderColor = (highlighted
+            ? UIColor.white.withAlphaComponent(0.85)
+            : UIColor.white.withAlphaComponent(0.45)).cgColor
+        iconView.tintColor = highlighted ? .white : .label
+    }
+}
+
 private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     static let diameter: CGFloat = 60.0
     private static let spinDuration: CFTimeInterval = 7.0
@@ -743,10 +1084,18 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
 
     var onTap: (() -> Void)?
     var onMoved: ((CGPoint) -> Void)?
+    var quickControlsEnabled: (() -> Bool)?
+    var isPlayingProvider: (() -> Bool)?
+    var onQuickButtonsShown: (() -> Void)?
+    var onQuickAction: ((LBQuickAction) -> Void)?
 
     private let pan = UIPanGestureRecognizer()
     private var dragStartCenter: CGPoint = .zero
     private var dragMaxDistance: CGFloat = 0
+    private var quickViews: [LBQuickActionView] = []
+    private var hoveredQuickView: LBQuickActionView?
+    private var quickGeneration = 0
+    private let quickHaptic = UISelectionFeedbackGenerator()
     private var suppressTapUntil: Double = 0
     private var material: String = ""
     private var spinning = false
@@ -1128,10 +1477,14 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         case .began:
             dragStartCenter = center
             dragMaxDistance = 0
+            quickHaptic.prepare()
         case .changed:
             let t = recognizer.translation(in: parent)
             dragMaxDistance = max(dragMaxDistance, hypot(t.x, t.y))
             guard dragMaxDistance > 6.0 else { return }
+            if quickViews.isEmpty, quickControlsEnabled?() ?? false {
+                showQuickButtons(in: parent)
+            }
             var c = dragStartCenter
             c.x += t.x
             c.y += t.y
@@ -1140,14 +1493,138 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
             c.x = max(margin + half, min(parent.bounds.width - margin - half, c.x))
             c.y = max(half + 24.0, min(parent.bounds.height - half - 20.0, c.y))
             center = c
-        case .ended, .cancelled, .failed:
+            updateQuickHover()
+        case .ended:
             if dragMaxDistance > 6.0 {
                 suppressTapUntil = Date().timeIntervalSince1970 + 0.6
-                onMoved?(center)
+                if let hovered = hoveredQuickView {
+                    let action = hovered.action
+                    hideQuickButtons()
+                    // Return to the pre-drag spot; position memory is
+                    // untouched because the disc never really moved.
+                    UIView.animate(withDuration: 0.25, delay: 0,
+                                   options: [.curveEaseOut, .beginFromCurrentState]) {
+                        self.center = self.dragStartCenter
+                    }
+                    onQuickAction?(action)
+                } else {
+                    hideQuickButtons()
+                    onMoved?(center)
+                }
+            } else {
+                hideQuickButtons()
+            }
+            dragMaxDistance = 0
+        case .cancelled, .failed:
+            hideQuickButtons()
+            if dragMaxDistance > 6.0 {
+                suppressTapUntil = Date().timeIntervalSince1970 + 0.6
+                UIView.animate(withDuration: 0.25, delay: 0,
+                               options: [.curveEaseOut, .beginFromCurrentState]) {
+                    self.center = self.dragStartCenter
+                }
             }
             dragMaxDistance = 0
         default:
             break
+        }
+    }
+
+    /// Three glass buttons around the drag-start position: next above,
+    /// previous below, play/pause toward the screen interior (mirrored
+    /// when the disc rests on the left edge). The whole group shifts so
+    /// no button leaves the safe area when the disc sits near the top
+    /// or bottom.
+    private func showQuickButtons(in parent: UIView) {
+        hideQuickButtons(animated: false)
+        let anchor = dragStartCenter
+        let inward: CGFloat = anchor.x > parent.bounds.width / 2.0 ? -1.0 : 1.0
+        let distance: CGFloat = 74.0
+        let playing = isPlayingProvider?() ?? false
+        let specs: [(LBQuickAction, String, String, CGPoint)] = [
+            (.next, "forward.end.fill", "下一曲",
+             CGPoint(x: anchor.x, y: anchor.y - distance)),
+            (.previous, "backward.end.fill", "上一曲",
+             CGPoint(x: anchor.x, y: anchor.y + distance)),
+            (.togglePlayPause, playing ? "pause.fill" : "play.fill",
+             playing ? "暂停" : "播放",
+             CGPoint(x: anchor.x + inward * distance, y: anchor.y)),
+        ]
+        let insets = parent.safeAreaInsets
+        let minX = insets.left + 31.0
+        let maxX = parent.bounds.width - insets.right - 31.0
+        let minY = insets.top + 31.0
+        let maxY = parent.bounds.height - insets.bottom - 31.0
+        var dy: CGFloat = 0
+        let topY = anchor.y - distance
+        let bottomY = anchor.y + distance
+        if topY < minY { dy = minY - topY }
+        if bottomY + dy > maxY { dy = maxY - bottomY }
+        quickGeneration += 1
+        for (action, symbol, label, rawCenter) in specs {
+            let view = LBQuickActionView(action: action, symbol: symbol, label: label)
+            var c = rawCenter
+            c.y += dy
+            c.x = max(minX, min(maxX, c.x))
+            c.y = max(minY, min(maxY, c.y))
+            view.center = c
+            view.alpha = 0
+            view.transform = CGAffineTransform(scaleX: 0.7, y: 0.7)
+            parent.insertSubview(view, belowSubview: self)
+            quickViews.append(view)
+        }
+        hoveredQuickView = nil
+        UIView.animate(withDuration: 0.18, delay: 0,
+                       options: [.curveEaseOut, .beginFromCurrentState]) {
+            for view in self.quickViews {
+                view.alpha = 1
+                view.transform = .identity
+            }
+        }
+        onQuickButtonsShown?()
+    }
+
+    private func hideQuickButtons(animated: Bool = true) {
+        guard !quickViews.isEmpty else { hoveredQuickView = nil; return }
+        let views = quickViews
+        quickViews = []
+        hoveredQuickView = nil
+        quickGeneration += 1
+        let generation = quickGeneration
+        let remove = {
+            for view in views { view.removeFromSuperview() }
+        }
+        guard animated else { remove(); return }
+        UIView.animate(withDuration: 0.15, delay: 0,
+                       options: [.curveEaseIn, .beginFromCurrentState]) {
+            for view in views { view.alpha = 0 }
+        } completion: { _ in
+            _ = generation
+            remove()
+        }
+    }
+
+    /// Highlight the button whose hit radius (button radius + 10pt
+    /// tolerance) contains the disc center; one haptic tick on entry.
+    private func updateQuickHover() {
+        guard !quickViews.isEmpty else { return }
+        var nearest: LBQuickActionView?
+        var nearestDistance = CGFloat.greatestFiniteMagnitude
+        for view in quickViews {
+            let d = hypot(center.x - view.center.x, center.y - view.center.y)
+            if d < nearestDistance {
+                nearestDistance = d
+                nearest = view
+            }
+        }
+        let target = nearestDistance <= 33.0 ? nearest : nil
+        guard target !== hoveredQuickView else { return }
+        hoveredQuickView?.setHighlighted(false)
+        hoveredQuickView = target
+        if let target = target {
+            target.setHighlighted(true)
+            quickHaptic.selectionChanged()
+            quickHaptic.prepare()
         }
     }
 }
@@ -1239,6 +1716,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             kLBPlayingNowKey: true,
             kLBLogEnabledKey: true,
             kLBShowFloatingButtonKey: true,
+            kLBDragQuickControlsKey: true,
             kLBThresholdKey: 50.0
         ])
         if let saved = d.array(forKey: kLBLogLinesKey) as? [String] {
@@ -1329,6 +1807,31 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             updateFloatingButtonVisibility()
             postStateChange()
         }
+    }
+
+    var dragQuickControlsEnabled: Bool {
+        get {
+            let d = UserDefaults.standard
+            if d.object(forKey: kLBDragQuickControlsKey) == nil { return true }
+            return d.bool(forKey: kLBDragQuickControlsKey)
+        }
+        set {
+            let d = UserDefaults.standard
+            let old = dragQuickControlsEnabled
+            d.set(newValue, forKey: kLBDragQuickControlsKey)
+            guard old != newValue else { return }
+            appendLog(newValue ? "拖动快捷控制已开启" : "拖动快捷控制已关闭")
+            postStateChange()
+        }
+    }
+
+    /// Same playing judgement the disc spin uses, for the play/pause
+    /// quick-button icon.
+    var isCurrentlyPlaying: Bool {
+        let cur = currentTrack
+        let ratePlaying = (cur?.lastRate ?? 0.0) > 0.05
+        let stillAdvancing = cur.map { lbNow() - $0.lastAdvanceAt < 4.0 } ?? false
+        return (cur?.confirmed ?? false) && (ratePlaying || stillAdvancing)
     }
 
     var floatingMaterial: String {
@@ -1783,6 +2286,21 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         btn.center = center
         btn.onTap = { [weak self] in self?.openSettings() }
         btn.onMoved = { [weak self] c in self?.floatingButtonMoved(to: c) }
+        btn.quickControlsEnabled = { [weak self] in self?.dragQuickControlsEnabled ?? false }
+        btn.isPlayingProvider = { [weak self] in self?.isCurrentlyPlaying ?? false }
+        btn.onQuickButtonsShown = { [weak self] in
+            guard let self = self else { return }
+            LBPlayerControl.resolve { [weak self] msg in self?.appendLog(msg) }
+        }
+        btn.onQuickAction = { [weak self] action in
+            guard let self = self else { return }
+            LBPlayerControl.perform(action) { [weak self] msg in self?.appendLog(msg) }
+            // Let the disc spin/cover catch up with the new state even
+            // if the next NowPlaying update is a while away.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.syncFloatingRecord()
+            }
+        }
         root.view.addSubview(btn)
         win.button = btn
         win.isHidden = true
