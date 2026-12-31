@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.2.7" // larger cover label, radial wedge highlight, no spindle hole
+let kLBVersion = "2.2.8" // 60pt disc, no status dot
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -169,8 +169,8 @@ private enum LBDiscTexture {
 
     private static func decode(_ chunks: [String]) -> UIImage? {
         guard let data = Data(base64Encoded: chunks.joined()) else { return nil }
-        // 420px over the 70pt control == @6x, crisp on Retina.
-        return UIImage(data: data, scale: 6.0)
+        // 420px over the 60pt control == @7x, crisp on Retina.
+        return UIImage(data: data, scale: 7.0)
     }
 
     private static let blackChunks: [String] = [
@@ -490,7 +490,7 @@ private final class LBVinylSurfaceView: UIView {
         UIColor(white: 1.0, alpha: 0.13).setStroke()
         innerHalo.stroke()
 
-        // Crisp rim reflections keep the 70pt disc readable.
+        // Crisp rim reflections keep the 60pt disc readable.
         ctx.saveGState()
         ctx.setLineCap(.round)
         ctx.setStrokeColor(UIColor(white: 1.0, alpha: 0.34).cgColor)
@@ -726,7 +726,7 @@ private final class LBDiscHighlightView: UIView {
 }
 
 private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
-    static let diameter: CGFloat = 70.0
+    static let diameter: CGFloat = 60.0
     private static let spinDuration: CFTimeInterval = 7.0
     private static let spinAnimationKey = "lb.disc.spin"
 
@@ -737,7 +737,6 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     private var dragStartCenter: CGPoint = .zero
     private var dragMaxDistance: CGFloat = 0
     private var suppressTapUntil: Double = 0
-    private var statusColor: UIColor = UIColor(white: 0.55, alpha: 1.0)
     private var material: String = ""
     private var spinning = false
     private var glassTint = UIColor(red: 0.96, green: 0.55, blue: 0.16, alpha: 1.0)
@@ -754,7 +753,6 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     private let coverImageView = UIImageView()
     private let previousCoverImageView = UIImageView()
     private let placeholderView = LBDiscPlaceholderView()
-    private let statusDot = UIView()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -814,15 +812,6 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         coverView.addSubview(previousCoverImageView)
         coverView.addSubview(coverImageView)
 
-        statusDot.isUserInteractionEnabled = false
-        statusDot.backgroundColor = statusColor
-        statusDot.layer.borderWidth = 2.0
-        statusDot.layer.shadowColor = UIColor.black.cgColor
-        statusDot.layer.shadowOpacity = 0.25
-        statusDot.layer.shadowRadius = 2.0
-        statusDot.layer.shadowOffset = CGSize(width: 0, height: 1.0)
-        addSubview(statusDot)
-
         setMaterial(kLBFloatingMaterialVinyl)
         disableSubviewInteraction()
 
@@ -864,22 +853,11 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
         previousCoverImageView.frame = coverView.bounds
         placeholderView.frame = coverView.bounds
         placeholderView.layer.cornerRadius = coverSide / 2.0
-        let dotSide: CGFloat = 10.0
-        statusDot.frame = CGRect(x: b.width - dotSide - 1.0, y: b.height - dotSide - 1.0,
-                                 width: dotSide, height: dotSide)
-        statusDot.layer.cornerRadius = dotSide / 2.0
         layer.shadowPath = UIBezierPath(ovalIn: b).cgPath
     }
 
-    func updateStatusColor(_ color: UIColor) {
-        statusColor = color
-        statusDot.backgroundColor = color
-    }
-
     /// CGColor borders do not track dynamic colors, so resolve them for
-    /// the current appearance and re-apply on appearance flips. The status
-    /// dot ring uses systemBackground (white in light, black in dark) so
-    /// the dot stays separated from the disc in both modes.
+    /// the current appearance and re-apply on appearance flips.
     private func applyAppearanceColors() {
         let dark = traitCollection.userInterfaceStyle == .dark
         let isVinyl = material != kLBFloatingMaterialFrosted
@@ -887,8 +865,6 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
             ? UIColor(white: 1.0, alpha: 0.72)
             : (dark ? UIColor(white: 1.0, alpha: 0.55)
                     : UIColor(white: 0.0, alpha: 0.20))).cgColor
-        statusDot.layer.borderColor = UIColor.systemBackground
-            .resolvedColor(with: traitCollection).cgColor
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -1545,13 +1521,6 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             return
         }
         guard let btn = overlayWindow?.button else { return }
-        if token.isEmpty {
-            btn.updateStatusColor(UIColor(white: 0.55, alpha: 1.0))
-        } else if let err = lastError, !err.isEmpty {
-            btn.updateStatusColor(.systemRed)
-        } else {
-            btn.updateStatusColor(UIColor(red: 0.949, green: 0.302, blue: 0.620, alpha: 1.0))
-        }
         btn.alpha = token.isEmpty ? 0.82 : 1.0
         btn.setNeedsDisplay()
         syncFloatingRecord()
