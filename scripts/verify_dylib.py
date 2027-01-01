@@ -577,7 +577,7 @@ def constructor_targets(info):
     return targets
 
 
-def verify(path):
+def verify(path, strict=False):
     with open(path, "rb") as f:
         data = f.read()
     info = parse_macho(data)
@@ -606,6 +606,8 @@ def verify(path):
 
     for warning in warnings:
         print("WARNING: %s" % warning)
+    if strict and warnings:
+        raise MachOError("strict mode: %d warning(s) treated as failure" % len(warnings))
     print("OK: constructor entry found for _CodaLBInit")
     digest = hashlib.sha256(data).hexdigest()
     print("size: %d bytes" % len(data))
@@ -616,11 +618,13 @@ def verify(path):
 
 
 def main(argv):
-    if len(argv) != 2:
-        print("usage: verify_dylib.py <CodaListenBrainz.dylib>")
+    args = [a for a in argv[1:] if a != "--strict"]
+    strict = "--strict" in argv[1:]
+    if len(args) != 1:
+        print("usage: verify_dylib.py [--strict] <CodaListenBrainz.dylib>")
         return 2
     try:
-        return verify(argv[1])
+        return verify(args[0], strict=strict)
     except MachOError as exc:
         print("ERROR: %s" % exc)
         return 1

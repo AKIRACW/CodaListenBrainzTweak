@@ -15,7 +15,7 @@ import QuartzCore
 import ObjectiveC
 import Security
 
-let kLBVersion = "2.3.2" // now-playing slide-hide, official logo, english entries
+let kLBVersion = "2.3.3" // disc spin decoupled from confirmation, explicit-pause anchor guard, review fixes
 let kLBClientName = "coda-listenbrainz-tweak"
 
 private let kLBTokenKey = "CodaLBToken"
@@ -67,10 +67,19 @@ func lbBool(_ value: Any?) -> Bool {
     return false
 }
 
+/// Double -> Int without trapping on NaN/Inf/huge network values.
+/// Manager-prefixed so it cannot collide with a same-module helper in
+/// the Swift UI file. The bound stays well inside Int64 range
+/// (Double(Int.max) itself rounds up to 2^63 and would trap).
+private func lbManagerIntClamped(_ value: Double) -> Int {
+    guard value.isFinite else { return 0 }
+    return Int(min(max(value, -9.0e18), 9.0e18))
+}
+
 private let lbTimeFormatter: DateFormatter = {
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
-    f.dateFormat = "HH:mm:ss"
+    f.dateFormat = "MM-dd HH:mm:ss"
     return f
 }()
 
@@ -102,20 +111,53 @@ private func lbKeychainSaveToken(_ token: String) -> Bool {
         kSecAttrService as String: kLBKeychainService,
         kSecAttrAccount as String: kLBKeychainAccount
     ]
-    SecItemDelete(base as CFDictionary)
+    let updateAttrs: [String: Any] = [
+        kSecValueData as String: Data(token.utf8),
+        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    ]
+    // Update in place first: the old delete-then-add lost the previous
+    // token whenever the add failed.
+    let updateStatus = SecItemUpdate(base as CFDictionary, updateAttrs as CFDictionary)
+    if updateStatus == errSecSuccess { return true }
     var attrs = base
     attrs[kSecValueData as String] = Data(token.utf8)
     attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-    return SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
+    if updateStatus == errSecItemNotFound {
+        let addStatus = SecItemAdd(attrs as CFDictionary, nil)
+        if addStatus != errSecSuccess {
+            NSLog("[CodaLB] Keychain SecItemAdd failed: OSStatus \(addStatus)")
+        }
+        return addStatus == errSecSuccess
+    }
+    // Update failed for another reason: last resort is delete + add so
+    // the new token can still land (the caller falls back to plaintext
+    // storage with a UI warning if this also fails).
+    NSLog("[CodaLB] Keychain SecItemUpdate failed: OSStatus \(updateStatus); retrying delete+add")
+    let deleteStatus = SecItemDelete(base as CFDictionary)
+    if deleteStatus != errSecSuccess && deleteStatus != errSecItemNotFound {
+        NSLog("[CodaLB] Keychain SecItemDelete (save retry) failed: OSStatus \(deleteStatus)")
+    }
+    let addStatus = SecItemAdd(attrs as CFDictionary, nil)
+    if addStatus != errSecSuccess {
+        NSLog("[CodaLB] Keychain SecItemAdd (save retry) failed: OSStatus \(addStatus)")
+    }
+    return addStatus == errSecSuccess
 }
 
-private func lbKeychainDeleteToken() {
+/// Returns the raw OSStatus so callers can surface a failed delete
+/// (errSecItemNotFound counts as already-deleted for the caller).
+@discardableResult
+private func lbKeychainDeleteToken() -> OSStatus {
     let query: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: kLBKeychainService,
         kSecAttrAccount as String: kLBKeychainAccount
     ]
-    SecItemDelete(query as CFDictionary)
+    let status = SecItemDelete(query as CFDictionary)
+    if status != errSecSuccess && status != errSecItemNotFound {
+        NSLog("[CodaLB] Keychain SecItemDelete failed: OSStatus \(status)")
+    }
+    return status
 }
 
 private func lbNow() -> Double {
@@ -148,6 +190,14 @@ private final class LBTrackState {
     var creditedSinceAnchor: Double = 0
     /// rate=0 但进度在推进时推断的播放状态（Coda 有时不报 rate）。
     var progressPlaying = false
+    /// 观测到 rate 由 >0.05 跌到 ≤0.05 的明确暂停。置位期间唱片立即
+    /// 停转（不等 lastAdvanceAt 窗口过期）、锚点随 tick 前移使暂停墙钟
+    /// 不进入补计对账；rate 恢复 >0.05 或 elapsed 与墙钟相称地推进
+    /// （rate=0 真实播放）时清除。rate 恒 0 从未观测到跃迁时不置位，
+    /// 保留进度陈旧跳变的补计主路径。
+    var explicitPaused = false
+    /// 本曲目是否曾观测到 rate >0.05（区分明确暂停与 rate 恒 0）。
+    var everRatePlaying = false
     var startedAt: Double = 0
     /// 插件实际确认开始播放的时刻；listened_at 以此为准（见 maybeSubmitCurrentTrack）。
     var confirmedAt: Double = 0
@@ -793,6 +843,7 @@ private enum LBPlayerControl {
     private static var toggleAddr: UInt = 0
     private static var previousAddr: UInt = 0
     private static var nextAddr: UInt = 0
+    private static var nextUnavailableReason = ""
     private static var metadataAddr: UInt = 0
     private static var showNowPlayingAddr: UInt = 0
     private static var showNowPlayingLogged = false
@@ -911,11 +962,15 @@ private enum LBPlayerControl {
     }
 
     /// Walk the symbol table once, collecting every address we need.
-    private static func lookupSymbols(in image: ImageInfo) -> [String: UInt] {
+    /// advanceToNext candidates are all collected (name + address) so
+    /// the caller can require exactly one instead of taking the first.
+    private static func lookupSymbols(in image: ImageInfo)
+        -> (found: [String: UInt], nextCandidates: [(name: String, addr: UInt)]) {
         guard let symbols = image.pointer(forFileOffset: image.symoff),
-              let strings = image.pointer(forFileOffset: image.stroff) else { return [:] }
+              let strings = image.pointer(forFileOffset: image.stroff) else { return ([:], []) }
         let exact: Set<String> = [sharedSymbol, toggleSymbol, previousSymbol, metadataSymbol, showNowPlayingSymbol]
         var found: [String: UInt] = [:]
+        var nextCandidates: [(name: String, addr: UInt)] = []
         let strBase = strings.assumingMemoryBound(to: UInt8.self)
         for i in 0..<image.nsyms {
             let nl = symbols.advanced(by: Int(i) * 16) // sizeof(nlist_64)
@@ -938,17 +993,18 @@ private enum LBPlayerControl {
             let addr = UInt(value + image.slide)
             if exact.contains(name), found[name] == nil {
                 found[name] = addr
-            } else if found["next"] == nil,
-                      name.hasPrefix(nextPrefix),
-                      name.contains("advanceToNext"),
+            } else if name.hasPrefix(nextPrefix),
+                      // Length-prefixed anchor: advanceToNextTrack etc.
+                      // (a longer name containing the substring) no longer match.
+                      name.contains("13advanceToNext"),
                       name.hasSuffix(nextSuffix),
                       !name.contains("acfU"), // closure, not the method
                       image.isInText(addr) {
-                found["next"] = addr
+                nextCandidates.append((name: name, addr: addr))
             }
-            if found.count == exact.count + 1 { break }
+            // No early break: uniqueness requires scanning every symbol.
         }
-        return found
+        return (found, nextCandidates)
     }
 
     @discardableResult
@@ -960,11 +1016,25 @@ private enum LBPlayerControl {
             log("播放控制符号解析失败（\(failReason)，镜像 \(imageDesc)）：快捷按钮松开将不触发")
             return false
         }
-        let found = lookupSymbols(in: image)
+        let lookup = lookupSymbols(in: image)
+        let found = lookup.found
         let storage = found[sharedSymbol] ?? 0
         let toggle = found[toggleSymbol] ?? 0
         let previous = found[previousSymbol] ?? 0
-        let next = found["next"] ?? 0
+        // advanceToNext is shape-matched, so it is only trusted when
+        // exactly one candidate exists; otherwise next is disabled
+        // alone and the other controls keep working.
+        let nextCandidates = lookup.nextCandidates
+        var next: UInt = 0
+        if nextCandidates.count == 1 {
+            next = nextCandidates[0].addr
+        } else if nextCandidates.isEmpty {
+            nextUnavailableReason = "no-next"
+        } else {
+            nextUnavailableReason = "next-ambiguous(\(nextCandidates.count))"
+            log("advanceToNext 候选不唯一（\(nextCandidates.count) 个），已禁用下一曲："
+                + nextCandidates.map { $0.name }.joined(separator: ", "))
+        }
         let metadata = found[metadataSymbol] ?? 0
         let showNP = found[showNowPlayingSymbol] ?? 0
         // Keep individually segment-validated addresses: the
@@ -976,10 +1046,10 @@ private enum LBPlayerControl {
         if storage == 0 { failReason = "no-shared" }
         else if toggle == 0 { failReason = "no-toggle" }
         else if previous == 0 { failReason = "no-previous" }
-        else if next == 0 { failReason = "no-next" }
         else if metadata == 0 { failReason = "no-metadata" }
         else if !image.isInData(storage) || !image.isInText(toggle) ||
-                !image.isInText(previous) || !image.isInText(next) ||
+                !image.isInText(previous) ||
+                (next != 0 && !image.isInText(next)) ||
                 !image.isInText(metadata) { failReason = "segment-check" }
         guard failReason.isEmpty else {
             log("播放控制符号解析失败（\(failReason)，镜像 \(imageDesc)）：快捷按钮松开将不触发")
@@ -989,7 +1059,11 @@ private enum LBPlayerControl {
         previousAddr = previous
         nextAddr = next
         available = true
-        log("播放控制符号解析成功（镜像 \(imageDesc)）：上一曲/下一曲/播放暂停可用")
+        if nextAddr != 0 {
+            log("播放控制符号解析成功（镜像 \(imageDesc)）：上一曲/下一曲/播放暂停可用")
+        } else {
+            log("播放控制符号解析成功（镜像 \(imageDesc)）：上一曲/播放暂停可用，下一曲不可用（\(nextUnavailableReason)）")
+        }
         return true
     }
 
@@ -1027,6 +1101,10 @@ private enum LBPlayerControl {
         case .togglePlayPause:
             lbSWCallVoid(toggleAddr, instance)
         case .next:
+            guard nextAddr != 0 else {
+                log("快捷控制「下一曲」未触发：advanceToNext 不可用（\(nextUnavailableReason)）")
+                return
+            }
             lbSWCallBool(nextAddr, instance, 1) // userInitiated: true
         }
         log("快捷控制已触发：\(action.logName)")
@@ -1452,9 +1530,12 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
             if !spinning {
                 spinning = true
                 startSpin()
-            } else if rotator.layer.animation(forKey: Self.spinAnimationKey) == nil {
+            } else if rotator.layer.animation(forKey: Self.spinAnimationKey) == nil
+                        || rotator.layer.speed == 0 {
                 // Restore the animation if the system dropped it while the app
-                // was backgrounded or the overlay window was re-attached.
+                // was backgrounded or the overlay window was re-attached, and
+                // restart it if the layer clock was left frozen (speed 0)
+                // with the animation object still present.
                 startSpin()
             }
         } else {
@@ -1478,6 +1559,12 @@ private final class LBFloatingButton: UIButton, UIGestureRecognizerDelegate {
     private func startSpin() {
         let from = currentRotationAngle()
         rotator.layer.removeAnimation(forKey: Self.spinAnimationKey)
+        // Unfreeze the layer clock in case backgrounding/slide-hide left
+        // speed 0 or a stale timeOffset behind; a fresh animation on a
+        // frozen layer would never advance.
+        rotator.layer.speed = 1.0
+        rotator.layer.timeOffset = 0.0
+        rotator.layer.beginTime = 0.0
         // Use UIView.transform rather than layer.transform so UIKit layout passes
         // cannot overwrite the model rotation and cancel the spin.
         CATransaction.begin()
@@ -1802,6 +1889,14 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
     private var activeFlushID: String?
     private var lastTrackPersistAt: Double = 0
     private var logLines: [String] = []
+    private var logPersistScheduled = false
+    /// Last disc-spin judgement, for flip-only logging.
+    private var lastDiscPlaying = false
+    /// Optimistic disc state after a quick play/pause toggle, held
+    /// until the 1.5s reconciliation sample (expiry is a safety net).
+    private var optimisticDiscPlaying: Bool?
+    private var optimisticDiscUntil: Double = 0
+    private var quickActionGeneration = 0
     private var pendingQueue: [[String: Any]] = []
     private var currentTrack: LBTrackState?
     private var overlayWindow: LBOverlayWindow?
@@ -1950,13 +2045,29 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         }
     }
 
+    /// The single disc-spin judgement, shared by the disc and the
+    /// play/pause quick-button icon. Deliberately decoupled from
+    /// scrobble confirmation: a new track with rate >0.05 spins
+    /// immediately even while unconfirmed. An observed explicit pause
+    /// (rate falling to <=0.05) stops it at once instead of waiting
+    /// out the still-advancing window; that window and the
+    /// progressPlaying expiry are unified at 4s for rate=0 playback
+    /// with sparse elapsed updates.
+    private func discPlayingNow() -> Bool {
+        if let optimistic = optimisticDiscPlaying, lbNow() < optimisticDiscUntil {
+            return optimistic
+        }
+        guard let cur = currentTrack else { return false }
+        if cur.explicitPaused { return false }
+        let ratePlaying = cur.lastRate > 0.05
+        let stillAdvancing = lbNow() - cur.lastAdvanceAt < 4.0
+        return ratePlaying || stillAdvancing
+    }
+
     /// Same playing judgement the disc spin uses, for the play/pause
     /// quick-button icon.
     var isCurrentlyPlaying: Bool {
-        let cur = currentTrack
-        let ratePlaying = (cur?.lastRate ?? 0.0) > 0.05
-        let stillAdvancing = cur.map { lbNow() - $0.lastAdvanceAt < 4.0 } ?? false
-        return (cur?.confirmed ?? false) && (ratePlaying || stillAdvancing)
+        discPlayingNow()
     }
 
     var floatingMaterial: String {
@@ -2094,12 +2205,15 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         _tokenStoredInsecurely = false
         _accountGeneration += 1
         tokenLock.unlock()
-        lbKeychainDeleteToken()
+        let keychainStatus = lbKeychainDeleteToken()
         let d = UserDefaults.standard
         d.removeObject(forKey: kLBTokenKey)
         d.removeObject(forKey: kLBUserNameKey)
         clearPendingQueue(reason: "清除 Token")
         lastError = nil
+        if keychainStatus != errSecSuccess && keychainStatus != errSecItemNotFound {
+            appendLog("Keychain Token 删除失败（OSStatus \(keychainStatus)），下次启动可能恢复旧 Token", isError: true)
+        }
         appendLog("已清除 ListenBrainz Token 与待重试队列")
         postStateChange()
     }
@@ -2120,8 +2234,22 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         if logLines.count > kLBMaxLogLines {
             logLines.removeFirst(logLines.count - kLBMaxLogLines)
         }
-        UserDefaults.standard.set(logLines, forKey: kLBLogLinesKey)
+        scheduleLogPersist()
         NotificationCenter.default.post(name: Notification.Name(kLBLogChangedNotification), object: nil)
+    }
+
+    /// Coalesce log persistence: writing the whole 300-line array to
+    /// UserDefaults on every line is wasteful during flip bursts.
+    /// In-memory lines (settings page, export) are always current;
+    /// a crash inside the 0.75s window can lose only the last lines.
+    private func scheduleLogPersist() {
+        if logPersistScheduled { return }
+        logPersistScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+            guard let self = self else { return }
+            self.logPersistScheduled = false
+            UserDefaults.standard.set(self.logLines, forKey: kLBLogLinesKey)
+        }
     }
 
     var logsText: String {
@@ -2151,7 +2279,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         let now = Date()
         let stamp = DateFormatter()
         stamp.locale = Locale(identifier: "en_US_POSIX")
-        stamp.dateFormat = "yyyyMMdd-HHmm"
+        stamp.dateFormat = "yyyyMMdd-HHmmss"
         let name = "CodaListenBrainz-log-\(stamp.string(from: now)).txt"
         let header = DateFormatter()
         header.locale = Locale(identifier: "en_US_POSIX")
@@ -2193,12 +2321,23 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             DispatchQueue.main.async { [weak self] in self?.syncFloatingRecord(forceCoverRetry: forceCoverRetry) }
             return
         }
+        let cur = currentTrack
+        let playing = discPlayingNow()
+        if playing != lastDiscPlaying {
+            // Update before logging so a log-notification observer
+            // re-entering here cannot log the same flip twice.
+            lastDiscPlaying = playing
+            appendLog(String(format: "唱片旋转判定翻转: %@ | rate %.2f 进度 %.1fs | %@ | confirmed:%@ explicitPaused:%@ optimistic:%@",
+                             playing ? "停→转" : "转→停",
+                             cur?.lastRate ?? 0.0, cur?.lastElapsed ?? 0.0,
+                             appStateLabel,
+                             (cur?.confirmed ?? false) ? "是" : "否",
+                             (cur?.explicitPaused ?? false) ? "是" : "否",
+                             (lbNow() < optimisticDiscUntil ? optimisticDiscPlaying : nil)
+                                 .map { $0 ? "转" : "停" } ?? "无"))
+        }
         guard let btn = overlayWindow?.button else { return }
         btn.setMaterial(floatingMaterial)
-        let cur = currentTrack
-        let ratePlaying = (cur?.lastRate ?? 0.0) > 0.05
-        let stillAdvancing = cur.map { lbNow() - $0.lastAdvanceAt < 4.0 } ?? false
-        let playing = (cur?.confirmed ?? false) && (ratePlaying || stillAdvancing)
         btn.setPlaying(playing)
         guard let track = cur else {
             if !floatingTrackKey.isEmpty {
@@ -2268,7 +2407,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             } else if attempt < 6 {
                 let delay = min(60.0, 3.0 * pow(2.0, Double(attempt - 1)))
                 self.floatingCoverNextRetryAt = lbNow() + delay
-                self.appendLog("悬浮球封面未命中（第 \(attempt) 次，\(Int(delay))s 后重试）: \(track.title) - \(track.artist)")
+                self.appendLog("悬浮球封面未命中（第 \(attempt) 次，\(lbManagerIntClamped(delay))s 后重试）: \(track.title) - \(track.artist)")
             } else {
                 // Retries exhausted: do not keep showing the previous
                 // track's cover.
@@ -2430,11 +2569,32 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         }
         btn.onQuickAction = { [weak self] action in
             guard let self = self else { return }
+            self.quickActionGeneration += 1
+            let generation = self.quickActionGeneration
+            if action == .togglePlayPause, self.currentTrack != nil {
+                // Optimistic flip: NowPlaying may lag or never update
+                // for a pause, so do not leave the disc spinning on
+                // stale state while waiting for the samples below.
+                let target = !self.discPlayingNow()
+                self.optimisticDiscPlaying = target
+                self.optimisticDiscUntil = lbNow() + 1.6
+                self.appendLog("快捷播放/暂停乐观更新: 唱片→\(target ? "转" : "停")")
+                self.syncFloatingRecord()
+            }
             LBPlayerControl.perform(action) { [weak self] msg in self?.appendLog(msg) }
-            // Let the disc spin/cover catch up with the new state even
-            // if the next NowPlaying update is a while away.
+            // Actively sample NowPlaying instead of re-syncing from
+            // stale lastRate/confirmed, then reconcile the optimistic
+            // state against a second sample.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                self?.syncFloatingRecord()
+                guard let self = self, self.quickActionGeneration == generation else { return }
+                self.observeInfo(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self = self, self.quickActionGeneration == generation else { return }
+                self.observeInfo(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+                self.optimisticDiscPlaying = nil
+                self.optimisticDiscUntil = 0
+                self.syncFloatingRecord()
             }
         }
         root.view.addSubview(btn)
@@ -2833,8 +2993,12 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             fresh.lastElapsed = elapsed
             fresh.lastObservedAt = now
             fresh.lastProgressAt = now
-            fresh.lastAdvanceAt = now
+            // No advance observed yet: a rate=0 track first seen paused
+            // must not spin on the still-advancing window. rate >0.05
+            // spins via ratePlaying regardless of confirmation.
+            fresh.lastAdvanceAt = 0
             fresh.lastRate = rate
+            fresh.everRatePlaying = rate > 0.05
             fresh.startedAt = now
             fresh.firstSeenAt = now
             fresh.firstElapsed = elapsed
@@ -2899,6 +3063,67 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         let appState = UIApplication.shared.applicationState
         let inBackground = appState == .background
 
+        // Explicit-pause state machine + commensurate-advance test,
+        // shared by the unconfirmed and confirmed branches below.
+        // An advance is commensurate when the elapsed increment fits
+        // the wall clock since the last sample or since the anchor
+        // (tolerance 1.5s + 5%): a stale-info jump after frozen
+        // elapsed fits the anchor, a seek jump fits neither.
+        let observedSegmentDelta = elapsed - current.lastElapsed
+        let observedSegmentWall = max(0.0, now - current.lastObservedAt)
+        let observedAnchorAt = current.confirmed ? current.progressAnchorAt : current.firstSeenAt
+        let observedAnchorElapsed = current.confirmed ? current.progressAnchorElapsed : current.firstElapsed
+        let observedAnchorWall = max(0.0, now - observedAnchorAt)
+        let observedAnchorDelta = elapsed - observedAnchorElapsed
+        let commensurateAdvance = observedSegmentDelta > 0.03 &&
+            (observedSegmentDelta <= observedSegmentWall + 1.5 + observedSegmentWall * 0.05 ||
+             (observedAnchorDelta > 0.03 &&
+              observedAnchorDelta <= observedAnchorWall + 1.5 + observedAnchorWall * 0.05))
+        let previousRate = current.lastRate
+        let wasRatePlaying = previousRate > 0.05
+        if ratePlaying {
+            current.everRatePlaying = true
+            current.explicitPaused = false
+        } else if !isNew && wasRatePlaying {
+            // Observed pause transition: stop the disc now, and keep
+            // paused wall time out of the anchor reconciliation.
+            // Latch even if this sample's elapsed advanced (that is
+            // usually just the advance up to the pause moment); if
+            // later samples keep advancing commensurately it is
+            // rate=0 playback and the branch below unlatches.
+            current.explicitPaused = true
+            current.progressPlaying = false
+        } else if current.explicitPaused && commensurateAdvance {
+            // Elapsed resumed advancing despite rate=0: real playback.
+            current.explicitPaused = false
+            appendLog(String(format: "elapsed 继续推进，解除显式暂停（rate=0 播放）: %@ - %@ | rate %.2f 进度 %.1fs | %@",
+                             current.title, current.artist, rate, elapsed, appStateLabel))
+        }
+        if !isNew && wasRatePlaying != ratePlaying {
+            appendLog(String(format: "rate 跳变: %.2f→%.2f | %@ - %@ | 进度 %.1fs | %@ | confirmed:%@ explicitPaused:%@",
+                             previousRate, rate, current.title, current.artist,
+                             elapsed, appStateLabel,
+                             current.confirmed ? "是" : "否",
+                             current.explicitPaused ? "是" : "否"))
+        }
+        if current.explicitPaused && current.everRatePlaying && !commensurateAdvance {
+            // Anchor forward while explicitly paused (frozen or seek
+            // samples alike): a later seek/resume reconciles from
+            // here, so paused time can never fund back-credit. Only
+            // an observed transition gets this treatment -- a track
+            // that has only ever reported rate=0 keeps its anchor so
+            // the stale-jump back-credit path still works, and a
+            // stalled tick (process suspended) observes no pause, so
+            // genuine playback during the stall still reconciles.
+            current.progressAnchorAt = now
+            current.progressAnchorElapsed = elapsed
+            current.creditedSinceAnchor = 0
+            if !current.confirmed {
+                current.firstSeenAt = now
+                current.firstElapsed = elapsed
+            }
+        }
+
         if !current.confirmed {
             // Coda 有时长时间报 rate=0 且 NowPlaying 进度冻结（如整首歌 91s
             // 后才刷新到 90.3s），只靠 rate 会迟迟不确认、已听从确认时刻起算
@@ -2913,13 +3138,17 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             let anchorWall = max(0.0, now - current.firstSeenAt)
             let anchorDelta = elapsed - current.firstElapsed
             let staleJumpPlaying = progressAdvanced && anchorDelta > 0.03 &&
-                anchorDelta <= anchorWall + max(3.0, anchorWall * 0.10)
+                anchorDelta <= anchorWall + 1.5 + anchorWall * 0.05
             let backgroundPlaying = ratePlaying && (inBackground || (gHasSeenPlayback && appState != .active))
-            if (ratePlaying && progressAdvanced) || plausibleAdvance ||
-                staleJumpPlaying || backgroundPlaying {
+            // While explicitly paused, only a commensurate advance may
+            // confirm: the looser plausibleAdvance window would let a
+            // paused seek confirm and back-credit the seek distance.
+            if ((ratePlaying && progressAdvanced) || plausibleAdvance ||
+                staleJumpPlaying || backgroundPlaying) &&
+                (!current.explicitPaused || commensurateAdvance) {
                 var backCredit = 0.0
                 if anchorDelta > 0.03 &&
-                    anchorDelta <= anchorWall + max(3.0, anchorWall * 0.10) {
+                    anchorDelta <= anchorWall + 1.5 + anchorWall * 0.05 {
                     backCredit = anchorDelta
                 } else if plausibleAdvance {
                     backCredit = segmentDelta
@@ -2934,7 +3163,12 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                 current.confirmedAt = now - backCredit
                 current.startedAt = now - max(0.0, elapsed)
                 current.lastProgressAt = now
-                current.lastAdvanceAt = now
+                // Only a commensurate advance (or live rate) refreshes
+                // the still-advancing window; a seek jump must not
+                // spin the disc for the next 4s.
+                if commensurateAdvance || ratePlaying {
+                    current.lastAdvanceAt = now
+                }
                 current.lastObservedAt = now
                 current.lastElapsed = elapsed
                 current.lastRate = rate
@@ -2942,7 +3176,9 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                 current.progressAnchorAt = now
                 current.progressAnchorElapsed = elapsed
                 current.creditedSinceAnchor = 0
-                current.progressPlaying = progressAdvanced
+                current.progressPlaying = commensurateAdvance && !current.explicitPaused
+                appendLog(String(format: "confirmed 变化: false→true | %@ - %@ | rate %.2f 进度 %.1fs | %@",
+                                 current.title, current.artist, rate, elapsed, appStateLabel))
                 let source = (backgroundPlaying && !progressAdvanced) ? "后台判定"
                     : (staleJumpPlaying && !plausibleAdvance ? "进度补计" : "进度推进")
                 appendLog(String(format: "▶ 开始播放（%@）: %@ - %@ | 时长 %.0fs | 进度 %.1fs%@",
@@ -2968,12 +3204,19 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         // 增量远超墙钟是 seek，跳过部分不计。creditedSinceAnchor 防重复补计。
         let segmentDelta = elapsed - current.lastElapsed
         if segmentDelta > 0.03 {
-            current.lastAdvanceAt = now
-            current.progressPlaying = true
+            // Only commensurate advances refresh the spin window: a
+            // paused seek jump fits neither sample nor anchor wall
+            // clock and must not spin the disc or look like playback.
+            if commensurateAdvance && !current.explicitPaused {
+                current.lastAdvanceAt = now
+                current.progressPlaying = true
+            } else if !ratePlaying {
+                current.progressPlaying = false
+            }
             let anchorWall = max(0.0, now - current.progressAnchorAt)
             let anchorDelta = elapsed - current.progressAnchorElapsed
             if anchorDelta > 0.03 &&
-                anchorDelta <= anchorWall + max(3.0, anchorWall * 0.10) {
+                anchorDelta <= anchorWall + 1.5 + anchorWall * 0.05 {
                 var extra = anchorDelta - current.creditedSinceAnchor
                 if current.duration > 1.0 {
                     extra = min(extra, max(0.0, current.duration + 5.0 - current.listenedSeconds))
@@ -2995,7 +3238,8 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             current.progressAnchorAt = now
             current.progressAnchorElapsed = elapsed
             current.creditedSinceAnchor = 0
-        } else if !ratePlaying && now - current.lastAdvanceAt > 2.5 {
+        } else if !ratePlaying && now - current.lastAdvanceAt > 4.0 {
+            // Unified with the disc still-advancing window (was 2.5s).
             current.progressPlaying = false
         }
         current.lastObservedAt = now
@@ -3020,6 +3264,8 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                              cur.submitted ? "是" : "否"))
         }
         currentTrack = nil
+        optimisticDiscPlaying = nil
+        optimisticDiscUntil = 0
         clearPersistedCurrentTrack()
         postStateChange()
     }
@@ -3086,22 +3332,25 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         track.startedAt = lbDouble(dict["startedAt"])
         track.confirmedAt = lbDouble(dict["confirmedAt"])
         if track.confirmedAt <= 0 { track.confirmedAt = track.startedAt > 0 ? track.startedAt : savedAt }
-        track.listenedAt = Int(lbDouble(dict["listenedAt"]))
+        track.listenedAt = lbManagerIntClamped(lbDouble(dict["listenedAt"]))
         track.submitted = lbBool(dict["submitted"])
         track.confirmed = true
         track.playingNowSent = false
         track.lastRate = 0
         track.lastObservedAt = now
         track.lastProgressAt = now
-        track.lastAdvanceAt = now
+        // Unknown whether playback survived the restart: no
+        // still-advancing credit, so the disc stays still until a
+        // live rate or a commensurate advance is observed.
+        track.lastAdvanceAt = 0
         track.firstSeenAt = now
         track.firstElapsed = track.lastElapsed
         track.progressAnchorAt = now
         track.progressAnchorElapsed = track.lastElapsed
         currentTrack = track
-        appendLog(String(format: "恢复上次曲目状态: %@ - %@ | 已听 %.0fs | 已上报:%@",
+        appendLog(String(format: "恢复上次曲目状态: %@ - %@ | 已听 %.0fs | 已上报:%@ | confirmed:true rate 0.00 进度 %.1fs",
                          track.title, track.artist, track.listenedSeconds,
-                         track.submitted ? "是" : "否"))
+                         track.submitted ? "是" : "否", track.lastElapsed))
     }
 
     private func thresholdSeconds(for track: LBTrackState) -> Double {
@@ -3177,7 +3426,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
         // 把没听过的时间算进去；confirmedAt 只差确认延迟（通常数秒），且随
         // 曲目状态持久化，重启恢复同一值、submitted 标记保证不重复上报。
         let listenedBase = cur.confirmedAt > 0 ? cur.confirmedAt : cur.startedAt
-        cur.listenedAt = Int(floor(listenedBase))
+        cur.listenedAt = lbManagerIntClamped(floor(listenedBase))
         persistCurrentTrack(force: true)
         let label = "\(cur.title) - \(cur.artist)"
         appendLog(String(format: "达到上报门槛（已听 %.0fs / 门槛 %.0fs），提交 single: %@",
@@ -3199,7 +3448,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
             "submission_client_version": kLBVersion
         ]
         if track.duration > 0.0 {
-            additional["duration"] = NSNumber(value: Int(llround(track.duration)))
+            additional["duration"] = NSNumber(value: lbManagerIntClamped(track.duration.rounded()))
         }
         var metadata: [String: Any] = [
             "artist_name": track.artist.isEmpty ? "Unknown artist" : track.artist,
@@ -3259,8 +3508,16 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                     let previousUser = self.userName
                     self.storeToken(token)
                     UserDefaults.standard.set(name, forKey: kLBUserNameKey)
-                    if !previousToken.isEmpty && (previousToken != token || previousUser != name) {
+                    // Only an account change clears the offline queue:
+                    // rotating the token for the same user must keep
+                    // pending listens queued under that account. (A
+                    // stored token with no stored user name cannot be
+                    // proven same-account, so that still clears.)
+                    if !previousToken.isEmpty && previousUser != name {
                         self.clearPendingQueue(reason: "切换 ListenBrainz 账号")
+                    } else if !previousToken.isEmpty && previousToken != token
+                                && !self.pendingQueue.isEmpty {
+                        self.appendLog("同账号轮换 Token，保留待重试队列（\(self.pendingQueue.count) 条）")
                     }
                     self.lastError = nil
                     self.appendLog("Token 校验成功，已登录: \(name)")
@@ -3481,7 +3738,7 @@ final class CodaLBManager: NSObject, UIGestureRecognizerDelegate, UIAdaptivePres
                 let exponent = Double(min(self.flushFailures - 1, 4))
                 self.flushDelay = min(600.0, 60.0 * pow(2.0, exponent))
                 self.lastFlushAttempt = lbNow()
-                self.appendLog("待重试队列将 \(Int(self.flushDelay)) 秒后重试（连续失败 \(self.flushFailures) 次）")
+                self.appendLog("待重试队列将 \(lbManagerIntClamped(self.flushDelay)) 秒后重试（连续失败 \(self.flushFailures) 次）")
             }
         }
     }

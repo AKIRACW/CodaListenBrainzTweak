@@ -7,6 +7,28 @@ import ImageIO
 
 private var LBManager: CodaLBManager { CodaLBManager.lbShared() }
 
+/// Clamp a server-supplied numeric value to a safe Int range. A hostile or
+/// corrupt payload (1e100, "inf", NaN via lbDouble) must never trap an
+/// Int(...) conversion and take the host app down with it. Private to this
+/// file (the Manager file defines lbDouble but no clamp helper), so the
+/// name cannot collide across the module.
+private func lbIntClampedSwift(_ value: Any?, lower: Int = -1_000_000_000,
+                               upper: Int = 1_000_000_000) -> Int {
+    let d = lbDouble(value)
+    guard d.isFinite else { return 0 }
+    return Int(min(max(d, Double(lower)), Double(upper)))
+}
+
+/// Copy text without syncing it to the user's other devices via Universal
+/// Clipboard, and let it expire from the pasteboard after 10 minutes
+/// (logs / playlist text can contain listening history).
+private func lbCopyLocalOnly(_ text: String) {
+    UIPasteboard.general.setItems(
+        [[UIPasteboard.typeAutomatic: text]],
+        options: [.localOnly: true,
+                  .expirationDate: Date().addingTimeInterval(600)])
+}
+
 private func lbHexColor(_ hex: Int, _ alpha: CGFloat = 1.0) -> UIColor {
     UIColor(red: CGFloat((hex >> 16) & 0xFF) / 255.0,
             green: CGFloat((hex >> 8) & 0xFF) / 255.0,
@@ -373,7 +395,10 @@ private final class CodaLBSettingsModel: ObservableObject {
                 self.validating = false
                 self.validationOK = ok
                 self.validationMessage = message
-                self.reload()
+                // On failure keep the typed token so a typo can be fixed
+                // in place; reload() would overwrite it with the old
+                // saved token. Success reloads to pick up the account.
+                if ok { self.reload() }
             }
         }
     }
@@ -701,7 +726,7 @@ private struct CodaLBLogsView: View {
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
-                    UIPasteboard.general.string = text
+                    lbCopyLocalOnly(text)
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                         copied = false
@@ -1687,30 +1712,23 @@ private actor LBArtworkLoader {
         }
     }
 
-    /// Stream a response body with a hard byte cap, aborting as soon as the
-    /// cap is exceeded instead of buffering an unbounded download.
+    /// Download a response body with a hard byte cap. The declared length
+    /// is checked before the body is read; the actual size is checked
+    /// after. URLSession buffers the body in chunks internally, which is
+    /// far cheaper than appending AsyncBytes one byte at a time. A body
+    /// that lies about its length is still rejected by the post-check
+    /// (it is only buffered, never decoded or cached).
     private func fetchData(_ request: URLRequest, maxBytes: Int) async -> (Data, HTTPURLResponse)? {
-        let bytes: URLSession.AsyncBytes
+        let data: Data
         let resp: URLResponse
         do {
-            (bytes, resp) = try await session.bytes(for: request)
+            (data, resp) = try await session.data(for: request)
         } catch {
             return nil
         }
         guard let http = resp as? HTTPURLResponse else { return nil }
         if http.expectedContentLength > Int64(maxBytes) { return nil }
-        var data = Data()
-        if http.expectedContentLength > 0 {
-            data.reserveCapacity(Int(http.expectedContentLength))
-        }
-        do {
-            for try await byte in bytes {
-                data.append(byte)
-                if data.count > maxBytes { return nil }
-            }
-        } catch {
-            return nil
-        }
+        if data.count > maxBytes { return nil }
         return (data, http)
     }
 
@@ -2393,7 +2411,8 @@ private final class CodaLBStatsStore: ObservableObject {
         let encodedUser = user.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? user
         var all: [LBListen] = []
         // Multiplicity of each dedup key accepted so far. Pages overlap at
-        // the boundary second (max_ts = oldest, inclusive), so a key seen
+        // the boundary second (max_ts = oldest + 1; max_ts is exclusive,
+        // matching the Listens page), so a key seen
         // k times before is skipped for its first k occurrences in the next
         // page and accepted beyond that: same-second listens that were cut
         // off by the previous page limit are recovered, identical repeats
@@ -2464,8 +2483,8 @@ private final class CodaLBStatsStore: ObservableObject {
                     return (meta["artist_mbid"] as? String) ?? (info["artist_mbid"] as? String)
                 }()
                 let releaseYear: Int? = {
-                    if let v = info["release_year"] { let n = Int(lbDouble(v)); if n > 0 { return n } }
-                    if let v = meta["release_year"] { let n = Int(lbDouble(v)); if n > 0 { return n } }
+                    if let v = info["release_year"] { let n = lbIntClampedSwift(v, lower: 0, upper: 9999); if n > 0 { return n } }
+                    if let v = meta["release_year"] { let n = lbIntClampedSwift(v, lower: 0, upper: 9999); if n > 0 { return n } }
                     return nil
                 }()
                 var genres: [String] = []
@@ -2494,8 +2513,11 @@ private final class CodaLBStatsStore: ObservableObject {
                                            releaseMBID: releaseMBID ?? "",
                                            durationMillis: Int((min(max(duration.isFinite ? duration : 0, 0), 86400) * 1000).rounded()))
                 // Length-prefixed so names containing "|" cannot collide;
-                // the occurrence suffix is filled in when accepted.
-                let baseID = "\(listenedAt)|\(trackName.count):\(trackName)|\(artistName.count):\(artistName)"
+                // release and recording identity are included so two
+                // same-second listens of the same track/artist from
+                // different releases do not share a ForEach identity.
+                // The occurrence suffix is filled in when accepted.
+                let baseID = "\(listenedAt)|\(trackName.count):\(trackName)|\(artistName.count):\(artistName)|\(release.count):\(release)|\(recordingMSID)|\(trackMBID)"
                 pageEntries.append((key: key, listen: LBListen(
                     id: baseID, listenedAt: listenedAt, track: trackName,
                     artist: artistName, release: release, duration: duration,
@@ -2534,14 +2556,17 @@ private final class CodaLBStatsStore: ObservableObject {
 
             if rawListens.count < 1000 { break }
             guard let oldest = oldestTs, oldest > 0 else { break }
-            if let prev = maxTs, oldest >= prev {
+            if let prev = maxTs, oldest + 1 >= prev {
                 // A full page within a single second: cannot page further.
                 truncated = true
                 break
             }
-            // Inclusive boundary: re-request the oldest second so listens
-            // sharing it that fell beyond the page limit are not lost.
-            maxTs = oldest
+            // max_ts is exclusive (< max_ts), so oldest + 1 re-includes
+            // the boundary second: listens sharing it that fell beyond
+            // the page limit are recovered and the overlap copies are
+            // dropped by the multiplicity reconciliation above. (Using
+            // oldest here silently skipped the rest of that second.)
+            maxTs = oldest + 1
             if page == maxPages - 1 { truncated = true }
         }
         return (all, truncated)
@@ -2939,6 +2964,9 @@ private struct LBArtworkView: View {
             let loaded = await LBArtworkLoader.shared.load(source: source, fallbackQuery: query, kind: kind,
                                                            artist: artist, release: release, track: track,
                                                            token: token)
+            // The task id changed while loading: this result belongs to
+            // the previous track and must not overwrite the new cover.
+            guard !Task.isCancelled else { return }
             image = loaded
             didFinishLoading = true
         }
@@ -3101,7 +3129,7 @@ private enum LBAPI {
         let artist = (meta["artist_name"] as? String) ?? ""
         guard !track.isEmpty || !artist.isEmpty else { return nil }
         let release = (meta["release_name"] as? String) ?? ""
-        let listenedAt = Int(lbDouble(raw["listened_at"]))
+        let listenedAt = lbIntClampedSwift(raw["listened_at"], lower: 0, upper: 4_102_444_800)
         let msid = (raw["recording_msid"] as? String)
             ?? (meta["recording_msid"] as? String)
             ?? (info["recording_msid"] as? String) ?? ""
@@ -3138,7 +3166,7 @@ private enum LBAPI {
             method: "POST", body: body, token: token) else { return [:] }
         var scores: [String: Int] = [:]
         for entry in (root["feedback"] as? [[String: Any]]) ?? [] {
-            let score = Int(lbDouble(entry["score"]))
+            let score = lbIntClampedSwift(entry["score"], lower: -1, upper: 1)
             if let mbid = entry["recording_mbid"] as? String, !mbid.isEmpty {
                 scores["mbid:\(mbid.lowercased())"] = score
             }
@@ -3262,7 +3290,7 @@ private enum LBAPI {
                 recordingMBID: mbid,
                 releaseMBID: caaRelease,
                 coverURL: caaRelease.isEmpty ? nil : "https://coverartarchive.org/release/\(caaRelease)/front-250",
-                durationMillis: Int(lbDouble(raw["duration"])))
+                durationMillis: lbIntClampedSwift(raw["duration"], lower: 0, upper: 86_400_000))
         }
     }
 }
@@ -3353,6 +3381,14 @@ private final class LBListensModel: ObservableObject {
     @Published var feedbackError: String?
     private var seenIDs: Set<String> = []
     private var oldestTs: Int?
+    /// Per-feedbackKey serialization for Love/Hate: while a request for a
+    /// key is in flight, further taps only update the latest desired
+    /// score (merged), and a single follow-up request sends it after the
+    /// in-flight one finishes. The generation counter lets a failed
+    /// request roll back only if no newer tap superseded it.
+    private var feedbackInFlight: Set<String> = []
+    private var feedbackPending: [String: (item: LBTrackItem, score: Int)] = [:]
+    private var feedbackGeneration: [String: Int] = [:]
     let context = LBDashboardContext()
 
     func load() async {
@@ -3372,11 +3408,14 @@ private final class LBListensModel: ObservableObject {
                 }
             }
             guard context.isCurrent else { return }
-            items = page
-            seenIDs = Set(page.map { $0.id })
-            oldestTs = page.map { $0.listenedAt }.filter { $0 > 0 }.min()
-            canLoadMore = page.count >= 50
-            await refreshScores(for: page)
+            items = page.items
+            seenIDs = Set(page.items.map { $0.id })
+            oldestTs = page.items.map { $0.listenedAt }.filter { $0 > 0 }.min()
+            // Judge the last page by the raw server count: entries the
+            // parser dropped (empty track/artist) must not make a full
+            // page look like the end of history.
+            canLoadMore = page.rawCount >= 50
+            await refreshScores(for: page.items)
         } catch {
             if context.isCurrent {
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -3393,13 +3432,13 @@ private final class LBListensModel: ObservableObject {
             // boundary second; duplicates are dropped by id.
             let page = try await fetchPage(maxTs: oldest + 1)
             guard context.isCurrent else { return }
-            let fresh = page.filter { !seenIDs.contains($0.id) }
+            let fresh = page.items.filter { !seenIDs.contains($0.id) }
             seenIDs.formUnion(fresh.map { $0.id })
             items.append(contentsOf: fresh)
-            if let newOldest = page.map({ $0.listenedAt }).filter({ $0 > 0 }).min() {
+            if let newOldest = page.items.map({ $0.listenedAt }).filter({ $0 > 0 }).min() {
                 oldestTs = min(oldest, newOldest)
             }
-            canLoadMore = page.count >= 50 && !fresh.isEmpty
+            canLoadMore = page.rawCount >= 50 && !fresh.isEmpty
             await refreshScores(for: fresh)
         } catch {
             if context.isCurrent {
@@ -3408,7 +3447,10 @@ private final class LBListensModel: ObservableObject {
         }
     }
 
-    private func fetchPage(maxTs: Int?) async throws -> [LBTrackItem] {
+    /// Returns the parsed items plus the raw server count, so callers can
+    /// tell a full page apart from the last page even when the parser
+    /// dropped some entries.
+    private func fetchPage(maxTs: Int?) async throws -> (items: [LBTrackItem], rawCount: Int) {
         var query = [URLQueryItem(name: "count", value: "50")]
         if let maxTs = maxTs { query.append(URLQueryItem(name: "max_ts", value: String(maxTs))) }
         let root = try await LBAPI.request(
@@ -3417,12 +3459,13 @@ private final class LBListensModel: ObservableObject {
         let payload = root["payload"] as? [String: Any] ?? [:]
         let raw = payload["listens"] as? [[String: Any]] ?? []
         var occurrence: [String: Int] = [:]
-        return raw.compactMap { entry in
+        let items = raw.compactMap { entry -> LBTrackItem? in
             guard let item = LBAPI.parseListen(entry) else { return nil }
             let n = occurrence[item.id, default: 0]
             occurrence[item.id] = n + 1
             return n == 0 ? item : LBAPI.parseListen(entry, occurrence: n)
         }
+        return (items, raw.count)
     }
 
     private func refreshScores(for newItems: [LBTrackItem]) async {
@@ -3444,19 +3487,70 @@ private final class LBListensModel: ObservableObject {
         }
         let previous = score(for: item)
         let next = previous == target ? 0 : target
-        scores[item.feedbackKey] = next
-        if !item.recordingMBID.isEmpty { scores["mbid:\(item.recordingMBID.lowercased())"] = next }
-        if !item.recordingMSID.isEmpty { scores["msid:\(item.recordingMSID.lowercased())"] = next }
+        applyScore(next, for: item)
+        let key = item.feedbackKey
+        let generation = (feedbackGeneration[key] ?? 0) + 1
+        feedbackGeneration[key] = generation
+        if feedbackInFlight.contains(key) {
+            // A request for this track is already running (it may retry
+            // for seconds): merge this tap into the latest pending score
+            // instead of racing a second request against it.
+            feedbackPending[key] = (item, next)
+            return
+        }
+        sendFeedback(item: item, score: next, previous: previous, generation: generation)
+    }
+
+    private func applyScore(_ value: Int, for item: LBTrackItem) {
+        scores[item.feedbackKey] = value
+        if !item.recordingMBID.isEmpty { scores["mbid:\(item.recordingMBID.lowercased())"] = value }
+        if !item.recordingMSID.isEmpty { scores["msid:\(item.recordingMSID.lowercased())"] = value }
+    }
+
+    /// Sends one feedback request for a key; on completion, sends the
+    /// merged pending score (if a newer tap arrived meanwhile) so the
+    /// server always ends at the latest tapped state, in order.
+    private func sendFeedback(item: LBTrackItem, score: Int, previous: Int, generation: Int) {
+        let key = item.feedbackKey
+        feedbackInFlight.insert(key)
         let token = context.token
         Task {
+            var failure: Error?
             do {
-                try await LBAPI.submitFeedback(item: item, score: next, token: token)
+                try await LBAPI.submitFeedback(item: item, score: score, token: token)
             } catch {
-                guard context.isCurrent else { return }
-                scores[item.feedbackKey] = previous
-                if !item.recordingMBID.isEmpty { scores["mbid:\(item.recordingMBID.lowercased())"] = previous }
-                if !item.recordingMSID.isEmpty { scores["msid:\(item.recordingMSID.lowercased())"] = previous }
-                feedbackError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                failure = error
+            }
+            feedbackInFlight.remove(key)
+            guard context.isCurrent else {
+                feedbackPending[key] = nil
+                return
+            }
+            if let pending = feedbackPending[key] {
+                // A newer tap superseded this request: never roll back
+                // over it, just send the latest desired score next. Its
+                // rollback target is the score this request established
+                // (or the pre-request score if this one failed).
+                feedbackPending[key] = nil
+                let established = failure == nil ? score : previous
+                if pending.score != established {
+                    sendFeedback(item: pending.item, score: pending.score,
+                                 previous: established,
+                                 generation: feedbackGeneration[key] ?? generation)
+                } else if failure != nil {
+                    // Latest desired state already matches the server;
+                    // only the superseded request failed.
+                    applyScore(established, for: pending.item)
+                }
+                return
+            }
+            if let failure = failure {
+                // Roll back only if no newer tap changed the state.
+                if feedbackGeneration[key] == generation {
+                    applyScore(previous, for: item)
+                }
+                feedbackError = (failure as? LocalizedError)?.errorDescription
+                    ?? failure.localizedDescription
             }
         }
     }
@@ -3580,7 +3674,7 @@ private final class LBTasteModel: ObservableObject {
                         URLQueryItem(name: "metadata", value: "true")],
                 token: context.token)
             guard context.isCurrent else { return }
-            totalCount = Int(lbDouble(root["total_count"]))
+            totalCount = lbIntClampedSwift(root["total_count"], lower: 0)
             let entries = root["feedback"] as? [[String: Any]] ?? []
             let parsed: [LBTrackItem] = entries.enumerated().map { index, entry in
                 if let meta = entry["track_metadata"] as? [String: Any] {
@@ -3590,7 +3684,7 @@ private final class LBTasteModel: ObservableObject {
                         if item.recordingMBID.isEmpty {
                             item.recordingMBID = (entry["recording_mbid"] as? String) ?? ""
                         }
-                        item.listenedAt = Int(lbDouble(entry["created"]))
+                        item.listenedAt = lbIntClampedSwift(entry["created"], lower: 0, upper: 4_102_444_800)
                         return item
                     }
                 }
@@ -3599,7 +3693,7 @@ private final class LBTasteModel: ObservableObject {
                 return LBTrackItem(id: "taste:\(offset + index)|\(mbid)|\(msid)",
                                    track: mbid.isEmpty ? "未知曲目" : "Recording \(mbid.prefix(8))…",
                                    artist: "", release: "",
-                                   listenedAt: Int(lbDouble(entry["created"])),
+                                   listenedAt: lbIntClampedSwift(entry["created"], lower: 0, upper: 4_102_444_800),
                                    recordingMSID: msid, recordingMBID: mbid)
             }
             let enriched = await LBAPI.enrichMissingMetadata(parsed, token: context.token)
@@ -3695,7 +3789,7 @@ private final class LBPlaylistsModel: ObservableObject {
                         URLQueryItem(name: "offset", value: String(offset))],
                 token: context.token)
             guard context.isCurrent else { return }
-            totalCount = Int(lbDouble(root["playlist_count"]))
+            totalCount = lbIntClampedSwift(root["playlist_count"], lower: 0)
             let raw = root["playlists"] as? [[String: Any]] ?? []
             let parsed = raw.compactMap { LBAPI.parsePlaylist($0) }
             if reset { playlists = parsed } else { playlists.append(contentsOf: parsed) }
@@ -4001,7 +4095,7 @@ private struct LBPlaylistShareSheet: View {
             .padding(.horizontal, 16)
 
             Button {
-                UIPasteboard.general.string = shareText
+                lbCopyLocalOnly(shareText)
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 copied = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
@@ -4196,10 +4290,24 @@ private struct LBPlaylistShareSheet: View {
             generateFailed = true
             return
         }
-        let rendered = LBPlaylistShareRenderer.render(
-            playlist: playlist, tracks: items,
-            totalCount: tracks.count, covers: covers)
-        if let rendered = rendered {
+        // Rendering up to 80 rows at scale 2 is a few hundred ms of CPU
+        // and a large bitmap; keep it off the main thread so the sheet
+        // stays responsive. UIImage is not Sendable, so the inputs cross
+        // in a box that is only read (never mutated) by the render task,
+        // and the finished image crosses back the same way.
+        let input = LBShareRenderInput(playlist: playlist, tracks: items,
+                                       totalCount: tracks.count, covers: covers)
+        let renderedBox = await Task.detached(priority: .userInitiated) {
+            LBImageBox(LBPlaylistShareRenderer.render(
+                playlist: input.playlist, tracks: input.tracks,
+                totalCount: input.totalCount, covers: input.covers))
+        }.value
+        if Task.isCancelled { return }
+        guard context.isCurrent else {
+            generateFailed = true
+            return
+        }
+        if let rendered = renderedBox.image {
             shareImage = rendered
         } else {
             generateFailed = true
@@ -4210,6 +4318,30 @@ private struct LBPlaylistShareSheet: View {
 private func lbShareCoverKey(_ item: LBTrackItem) -> String {
     if let url = item.coverURL, !url.isEmpty { return "url:" + url }
     return "name:\(item.artist.lowercased())|\(item.release.lowercased())|\(item.track.lowercased())"
+}
+
+/// Read-only box for crossing the render inputs into the detached render
+/// task. UIImage is not Sendable; nothing in the box is mutated after
+/// creation and the images are only drawn from, so sharing them with the
+/// render thread is safe.
+private final class LBShareRenderInput: @unchecked Sendable {
+    let playlist: LBPlaylistItem
+    let tracks: [LBTrackItem]
+    let totalCount: Int
+    let covers: [String: UIImage]
+    init(playlist: LBPlaylistItem, tracks: [LBTrackItem],
+         totalCount: Int, covers: [String: UIImage]) {
+        self.playlist = playlist
+        self.tracks = tracks
+        self.totalCount = totalCount
+        self.covers = covers
+    }
+}
+
+/// Same idea for the rendered image coming back to the main thread.
+private final class LBImageBox: @unchecked Sendable {
+    let image: UIImage?
+    init(_ image: UIImage?) { self.image = image }
 }
 
 /// Long-image renderer. Fixed brand-dark design (deep navy + orange) in
@@ -4948,7 +5080,7 @@ private struct LBDailyHeatmapCard: View {
         LBCardBox(title: "Daily Activity", subtitle: "weekday × hour · \(cache.range.englishTitle)") {
             let maxCount = max(1, cache.weekdayHourCounts.map(\.count).max() ?? 1)
             let weekdayNames = ["一", "二", "三", "四", "五", "六", "日"]
-            let cells: [Int: Int] = Dictionary(uniqueKeysWithValues: cache.weekdayHourCounts.map { ($0.weekday * 24 + $0.hour, $0.count) })
+            let cells: [Int: Int] = Dictionary(cache.weekdayHourCounts.map { ($0.weekday * 24 + $0.hour, $0.count) }, uniquingKeysWith: { first, _ in first })
             VStack(spacing: 4) {
                 HStack(spacing: 2) {
                     Text("").frame(width: 16)
